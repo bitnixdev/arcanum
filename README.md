@@ -8,13 +8,14 @@ Arcanum is a command-line utility for encrypting and managing sensitive files us
 
 ## Features
 
+- **Post-Quantum Encryption**: Native ML-KEM-768 + X25519 (`age1pq1...` / `age1tagpq1...`) key generation, encryption, and decryption via `age` 0.13
 - **File Encryption/Decryption**: Encrypt and decrypt files using age encryption
 - **Multiple Recipients**: Support for encrypting files to multiple recipients
 - **In-place Editing**: Edit encrypted files directly without manual decrypt/encrypt cycles
 - **Re-keying**: Update encryption keys for existing files
 - **Merge Conflict Resolution**: Handle merge conflicts in encrypted files
 - **Nix Integration**: Generate cache files for Nix-based projects
-- **SSH Key Support**: Use SSH keys for encryption and decryption
+- **Legacy Migration**: Decrypt and re-key existing X25519 and SSH-encrypted files with `AGE_PQC_REQUIRED` / `AGE_PQC_WARNINGS` support
 
 ## Installation
 
@@ -158,6 +159,26 @@ parent (`jj diff -r @-`), so the most recently committed change remains visible 
 is empty. Git uses staged/working-tree changes. Use `--from` to compare an arbitrary jj revset,
 bookmark, git commit, or branch with the jj working-copy parent or Git working tree.
 
+#### Generate a post-quantum identity
+
+```bash
+arcanum keygen -o ~/.config/age/keys.txt
+```
+
+Generates a hybrid post-quantum ML-KEM-768 + X25519 identity (`AGE-SECRET-KEY-PQ-1...`) with `0600`
+permissions and prints the corresponding `age1pq1...` public key to stderr. Pass `-y <identity>` to
+derive the public recipient key(s) from an existing identity file.
+
+#### List configured files and recipients
+
+```bash
+arcanum list [--full]
+```
+
+Lists each configured secret file, its post-quantum status (`[pq]`, `[legacy]`, `[plugin]`, or
+`[mixed - INVALID]`), and its recipients. Long post-quantum recipient keys are abbreviated unless
+`--full` is passed.
+
 #### Generate cache file
 
 ```bash
@@ -168,18 +189,45 @@ Regenerates the cache file for the current project. This is needed when adding n
 
 ### Identity Management
 
-Use the `--identity` flag to specify which identity file to use for encryption/decryption:
+By default, Arcanum looks for identities in the following order:
+
+1. Explicit `--identity <path>` flag(s)
+2. `$XDG_CONFIG_HOME/age/keys.txt` and `$XDG_CONFIG_HOME/arcanum/key.txt` (when `XDG_CONFIG_HOME` is set)
+3. `~/.config/age/keys.txt` and `~/.config/arcanum/key.txt` (and platform config dir equivalents)
+4. Legacy SSH fallbacks: `~/.ssh/id_ed25519` and `~/.ssh/id_rsa`
+
+Use the `--identity` flag to specify an explicit identity file:
 
 ```bash
-arcanum --identity ~/.ssh/id_ed25519 decrypt secrets.age secrets.txt
+arcanum --identity ~/.config/age/keys.txt decrypt secrets.age secrets.txt
 ```
+
+For Nix modules, `arcanum.identity` defaults to `/etc/arcanum/key.txt` on NixOS and nix-darwin, and
+`~/.config/age/keys.txt` in Home Manager and nix-chips dev shells.
+
+### Post-Quantum Migration
+
+Per [age's post-quantum guidance](https://age-encryption.org/pq-warning), legacy X25519 and SSH keys
+are deprecated for encryption and cannot be mixed with post-quantum (`age1pq1...` / `age1tagpq1...`)
+recipients in the same file.
+
+To migrate existing secrets:
+
+1. Generate post-quantum keys for each user and host (`arcanum keygen -o ~/.config/age/keys.txt` or `arcanum keygen -o /etc/arcanum/key.txt`).
+2. Replace legacy recipients with `age1pq1...` / `age1tagpq1...` recipients in your Nix configuration.
+3. Run `arcanum cache`, verify with `arcanum list`, and re-encrypt with `arcanum rekey`.
+
+Arcanum warns whenever legacy non-PQ keys or files are used and respects the standard environment variables:
+
+- `AGE_PQC_REQUIRED`: `ALLOW_INSECURE` (default), `ALLOW_ONLY_DECRYPT` (blocks encrypting to legacy recipients), or `YES` (blocks both encrypting and decrypting legacy files).
+- `AGE_PQC_WARNINGS`: unset (default warnings), `VERBOSE` (include legacy key/stanza details), or `SILENCE_I_KNOW_ITS_NOT_SAFE`.
 
 ## Configuration
 
 Arcanum uses a configuration system that defines:
 
 - **Files**: Which files should be encrypted and their destination paths
-- **Recipients**: Who can decrypt the files (SSH public keys or age public keys)
+- **Recipients**: Who can decrypt the files (post-quantum `age1pq1...` / `age1tagpq1...` keys, or legacy age/SSH keys during migration)
 - **Permissions**: File and directory permissions for decrypted files
 - **Ownership**: User and group ownership settings
 

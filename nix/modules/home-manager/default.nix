@@ -39,6 +39,8 @@ in {
   options = with types; {};
 
   config = {
+    arcanum.identity = mkDefault "${config.home.homeDirectory}/.config/age/keys.txt";
+
     home.activation = {
       arcanum = lib.hm.dag.entryAfter ["writeBoundary"] (
         concatStringsSep "\n" (

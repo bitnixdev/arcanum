@@ -1,6 +1,7 @@
 use age::armor::{ArmoredReader, Format};
-use age::cli_common::{StdinGuard, read_identities};
-use age::{Identity, Recipient};
+use age::cli_common::{StdinGuard, read_identities, read_recipients};
+use age::secrecy::ExposeSecret;
+use age::{EncryptError, Identity, Recipient};
 use clap::{Parser, Subcommand, ValueEnum};
 use digest::Digest;
 use dirs::cache_dir;
@@ -11,9 +12,370 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 use toor::config::Config;
 use toor::project::find_project_root;
+
+const PQ_WARNING_URL: &str = "https://age-encryption.org/pq-warning";
+const KNOWN_PQ_STANZA_TAGS: &[&str] = &["mlkem768x25519", "mlkem768p256tagv2", "mlkem768p256tag"];
+const KNOWN_LEGACY_STANZA_TAGS: &[&str] =
+    &["X25519", "ssh-ed25519", "ssh-rsa", "p256tag", "piv-p256"];
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum PqcRequired {
+    AllowInsecure,
+    AllowOnlyDecrypt,
+    Yes,
+}
+
+impl PqcRequired {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowInsecure => "ALLOW_INSECURE",
+            Self::AllowOnlyDecrypt => "ALLOW_ONLY_DECRYPT",
+            Self::Yes => "YES",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum PqcWarnings {
+    Default,
+    Verbose,
+    Silence,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PqcPolicy {
+    required: PqcRequired,
+    warnings: PqcWarnings,
+}
+
+impl PqcPolicy {
+    fn from_env() -> Result<Self, String> {
+        let required = std::env::var("AGE_PQC_REQUIRED").ok();
+        let warnings = std::env::var("AGE_PQC_WARNINGS").ok();
+        Self::from_values(required.as_deref(), warnings.as_deref())
+    }
+
+    fn from_values(required: Option<&str>, warnings: Option<&str>) -> Result<Self, String> {
+        let required = match required {
+            None | Some("") | Some("ALLOW_INSECURE") => PqcRequired::AllowInsecure,
+            Some("ALLOW_ONLY_DECRYPT") => PqcRequired::AllowOnlyDecrypt,
+            Some("YES") => PqcRequired::Yes,
+            Some(_) => {
+                return Err(
+                    "Invalid AGE_PQC_REQUIRED value. Use YES, ALLOW_ONLY_DECRYPT, or ALLOW_INSECURE."
+                        .to_string(),
+                );
+            }
+        };
+        let warnings = match warnings {
+            None | Some("") => PqcWarnings::Default,
+            Some("VERBOSE") => PqcWarnings::Verbose,
+            Some("SILENCE_I_KNOW_ITS_NOT_SAFE") => PqcWarnings::Silence,
+            Some(_) => {
+                return Err(
+                    "Invalid AGE_PQC_WARNINGS value. Use VERBOSE or SILENCE_I_KNOW_ITS_NOT_SAFE."
+                        .to_string(),
+                );
+            }
+        };
+        Ok(Self { required, warnings })
+    }
+
+    fn check_encrypt_recipients(&self, recipients: &[String]) -> Result<(), String> {
+        let mut pq_recipients = Vec::new();
+        let mut legacy_recipients = Vec::new();
+
+        for recipient in recipients {
+            let kind = classify_recipient(recipient);
+            if kind.is_post_quantum() {
+                pq_recipients.push((kind, recipient.as_str()));
+            } else if kind.is_legacy() {
+                legacy_recipients.push((kind, recipient.as_str()));
+            }
+        }
+
+        if !pq_recipients.is_empty() && !legacy_recipients.is_empty() {
+            let mut msg = format!(
+                "Cannot mix post-quantum and legacy non-PQ recipients in the same file. See {}\n",
+                PQ_WARNING_URL
+            );
+            msg.push_str("Post-quantum recipients:\n");
+            for (kind, r) in &pq_recipients {
+                msg.push_str(&format!(
+                    "  [{}] {}\n",
+                    kind.label(),
+                    format_recipient(r, false)
+                ));
+            }
+            msg.push_str("Legacy non-PQ recipients:\n");
+            for (kind, r) in &legacy_recipients {
+                msg.push_str(&format!(
+                    "  [{}] {}\n",
+                    kind.label(),
+                    format_recipient(r, false)
+                ));
+            }
+            msg.push_str(
+                "Replace the legacy recipients with post-quantum keys (`arcanum keygen`) and update your config.",
+            );
+            return Err(msg);
+        }
+
+        if !legacy_recipients.is_empty() && self.required != PqcRequired::AllowInsecure {
+            let mut msg = format!(
+                "Cannot encrypt to legacy non-PQ recipient(s) because AGE_PQC_REQUIRED={}. See {}\n",
+                self.required.as_str(),
+                PQ_WARNING_URL
+            );
+            for (kind, r) in &legacy_recipients {
+                msg.push_str(&format!(
+                    "  [{}] {}\n",
+                    kind.label(),
+                    format_recipient(r, false)
+                ));
+            }
+            return Err(msg.trim_end().to_string());
+        }
+
+        Ok(())
+    }
+
+    fn check_encrypt_labels(
+        &self,
+        all_postquantum: bool,
+        recipients: &[String],
+    ) -> Result<Option<String>, String> {
+        if all_postquantum {
+            return Ok(None);
+        }
+
+        if self.required != PqcRequired::AllowInsecure {
+            return Err(format!(
+                "Cannot encrypt to a recipient that does not assert post-quantum security because AGE_PQC_REQUIRED={}. See {}",
+                self.required.as_str(),
+                PQ_WARNING_URL
+            ));
+        }
+
+        if self.warnings == PqcWarnings::Silence {
+            return Ok(None);
+        }
+
+        let mut warning = format!(
+            "Warning: The encrypted file could be decrypted by a future quantum computer. See {}",
+            PQ_WARNING_URL
+        );
+        if self.warnings == PqcWarnings::Verbose {
+            let mut detailed = false;
+            for recipient in recipients {
+                let kind = classify_recipient(recipient);
+                if !kind.is_post_quantum() {
+                    warning.push_str(&format!(
+                        "\n  Non-PQ recipient ({}): {}",
+                        kind.detail(),
+                        format_recipient(recipient, false)
+                    ));
+                    detailed = true;
+                }
+            }
+            if !detailed {
+                warning
+                    .push_str("\n  At least one recipient did not assert the postquantum label.");
+            }
+        }
+        Ok(Some(warning))
+    }
+
+    fn check_decrypt_header<R>(
+        &self,
+        decryptor: &age::Decryptor<R>,
+    ) -> Result<Option<String>, String> {
+        let legacy_tags: Vec<&str> = KNOWN_LEGACY_STANZA_TAGS
+            .iter()
+            .copied()
+            .filter(|tag| decryptor.has_recipient_stanza_tag(tag) == Some(true))
+            .collect();
+
+        let has_known_pq = decryptor.is_scrypt()
+            || KNOWN_PQ_STANZA_TAGS
+                .iter()
+                .any(|tag| decryptor.has_recipient_stanza_tag(tag) == Some(true));
+
+        let is_post_quantum = legacy_tags.is_empty() && has_known_pq;
+        if is_post_quantum {
+            return Ok(None);
+        }
+
+        if self.required == PqcRequired::Yes {
+            let detail = if !legacy_tags.is_empty() {
+                format!(
+                    "This file includes non-post-quantum stanza(s) ({}), which were rejected by AGE_PQC_REQUIRED=YES.",
+                    legacy_tags.join(", ")
+                )
+            } else {
+                "This file is not known to use post-quantum encryption and was rejected by AGE_PQC_REQUIRED=YES."
+                    .to_string()
+            };
+            return Err(format!("{} See {}", detail, PQ_WARNING_URL));
+        }
+
+        if self.warnings == PqcWarnings::Silence {
+            return Ok(None);
+        }
+
+        let mut warning = format!(
+            "Warning: The encrypted file could be decrypted by a future quantum computer. See {}",
+            PQ_WARNING_URL
+        );
+        if self.warnings == PqcWarnings::Verbose {
+            if !legacy_tags.is_empty() {
+                warning.push_str(&format!(
+                    "\n  This file contains non-post-quantum recipient stanza(s): {}",
+                    legacy_tags.join(", ")
+                ));
+            } else {
+                warning.push_str(
+                    "\n  This file contains recipient stanza(s) not known to be post-quantum.",
+                );
+            }
+        }
+        Ok(Some(warning))
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum RecipientKind {
+    Pq,
+    TagPq,
+    LegacyX25519,
+    LegacyTag,
+    LegacySsh,
+    Plugin,
+    Unknown,
+}
+
+impl RecipientKind {
+    fn is_post_quantum(self) -> bool {
+        matches!(self, Self::Pq | Self::TagPq)
+    }
+
+    fn is_legacy(self) -> bool {
+        matches!(self, Self::LegacyX25519 | Self::LegacyTag | Self::LegacySsh)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pq | Self::TagPq => "pq",
+            Self::LegacyX25519 | Self::LegacyTag | Self::LegacySsh => "legacy",
+            Self::Plugin => "plugin",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Pq => "mlkem768x25519",
+            Self::TagPq => "mlkem768p256tagv2",
+            Self::LegacyX25519 => "X25519",
+            Self::LegacyTag => "p256tag",
+            Self::LegacySsh => "SSH",
+            Self::Plugin => "plugin",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+fn classify_recipient(recipient: &str) -> RecipientKind {
+    let trimmed = recipient.trim();
+    if let Some((hrp, _)) = trimmed.rsplit_once('1') {
+        match hrp {
+            "age1pq" => return RecipientKind::Pq,
+            "age1tagpq" => return RecipientKind::TagPq,
+            "age" => return RecipientKind::LegacyX25519,
+            "age1tag" => return RecipientKind::LegacyTag,
+            _ if hrp.starts_with("age1") => return RecipientKind::Plugin,
+            _ => {}
+        }
+    }
+    if trimmed.starts_with("ssh-") {
+        return RecipientKind::LegacySsh;
+    }
+    RecipientKind::Unknown
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FilePqcStatus {
+    PostQuantum,
+    Legacy,
+    Mixed,
+    Plugin,
+    PostQuantumAndPlugin,
+    LegacyAndPlugin,
+    Unknown,
+}
+
+impl FilePqcStatus {
+    fn from_recipients<'a>(recipients: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut has_pq = false;
+        let mut has_legacy = false;
+        let mut has_plugin = false;
+        let mut has_unknown = false;
+
+        for recipient in recipients {
+            match classify_recipient(recipient) {
+                RecipientKind::Pq | RecipientKind::TagPq => has_pq = true,
+                RecipientKind::LegacyX25519
+                | RecipientKind::LegacyTag
+                | RecipientKind::LegacySsh => has_legacy = true,
+                RecipientKind::Plugin => has_plugin = true,
+                RecipientKind::Unknown => has_unknown = true,
+            }
+        }
+
+        if has_pq && has_legacy {
+            Self::Mixed
+        } else if has_pq && has_plugin {
+            Self::PostQuantumAndPlugin
+        } else if has_legacy && has_plugin {
+            Self::LegacyAndPlugin
+        } else if has_pq && !has_unknown {
+            Self::PostQuantum
+        } else if has_legacy && !has_unknown {
+            Self::Legacy
+        } else if has_plugin && !has_unknown {
+            Self::Plugin
+        } else {
+            Self::Unknown
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::PostQuantum => "pq",
+            Self::Legacy => "legacy",
+            Self::Mixed => "mixed - INVALID",
+            Self::Plugin => "plugin",
+            Self::PostQuantumAndPlugin => "pq+plugin",
+            Self::LegacyAndPlugin => "legacy+plugin",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+fn format_recipient(recipient: &str, full: bool) -> String {
+    let trimmed = recipient.trim();
+    if full || trimmed.len() <= 120 {
+        return trimmed.to_string();
+    }
+    if let (Some(prefix), Some(suffix)) = (trimmed.get(..24), trimmed.get(trimmed.len() - 8..)) {
+        format!("{}...{}", prefix, suffix)
+    } else {
+        trimmed.to_string()
+    }
+}
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -71,7 +433,26 @@ enum Commands {
     },
 
     /// List configured files and their recipients
-    List,
+    List {
+        /// Print full recipient keys without abbreviating long post-quantum keys
+        #[arg(long)]
+        full: bool,
+    },
+
+    /// Generate a new post-quantum age identity (ML-KEM-768 + X25519)
+    Keygen {
+        /// Write the generated identity to this file (defaults to stdout)
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+
+        /// Convert an existing identity file to its public recipient key(s)
+        #[arg(short = 'y', long = "public-key", value_name = "IDENTITY")]
+        public_key: Option<PathBuf>,
+
+        /// Overwrite the output file if it already exists
+        #[arg(long)]
+        force: bool,
+    },
 
     /// Regenerate a cache file for the current project
     ///
@@ -128,29 +509,26 @@ struct CacheFile {
     flake: Option<ArcanumConfig>,
 }
 
-impl CacheFile {
-    fn recipients_for_file(&self, source: &Path) -> Vec<Box<dyn Recipient + Send>> {
-        let mut recipients: BTreeSet<String> = BTreeSet::new();
-        let flake = self.flake.as_ref().unwrap();
-        for (_, file) in &flake.files {
-            if source == file.source {
-                recipients.extend(file.recipients.clone());
-                recipients.extend(flake.admin_recipients.clone());
-            }
-        }
+struct ResolvedRecipients {
+    raw: Vec<String>,
+    parsed: Vec<Box<dyn Recipient + Send>>,
+}
 
-        for (_, config) in self.nixos.as_ref().unwrap() {
-            for (_, file) in &config.files {
+impl CacheFile {
+    fn recipient_strings_for_file(&self, source: &Path) -> BTreeSet<String> {
+        let mut recipients: BTreeSet<String> = BTreeSet::new();
+        if let Some(flake) = &self.flake {
+            for file in flake.files.values() {
                 if source == file.source {
                     recipients.extend(file.recipients.clone());
-                    recipients.extend(config.admin_recipients.clone());
+                    recipients.extend(flake.admin_recipients.clone());
                 }
             }
         }
 
-        if let Some(darwin_configs) = &self.darwin {
-            for (_, config) in darwin_configs {
-                for (_, file) in &config.files {
+        if let Some(nixos_configs) = &self.nixos {
+            for config in nixos_configs.values() {
+                for file in config.files.values() {
                     if source == file.source {
                         recipients.extend(file.recipients.clone());
                         recipients.extend(config.admin_recipients.clone());
@@ -159,45 +537,89 @@ impl CacheFile {
             }
         }
 
-        for (_, config) in self.home_manager.as_ref().unwrap() {
-            for (_, system) in config {
-                for (_, file) in &system.files {
+        if let Some(darwin_configs) = &self.darwin {
+            for config in darwin_configs.values() {
+                for file in config.files.values() {
                     if source == file.source {
                         recipients.extend(file.recipients.clone());
-                        recipients.extend(system.admin_recipients.clone());
+                        recipients.extend(config.admin_recipients.clone());
                     }
                 }
             }
         }
 
-        for (_, config) in self.dev_shells.as_ref().unwrap() {
-            for (_, system) in config {
-                for (_, file) in &system.files {
-                    if source == file.source {
-                        recipients.extend(file.recipients.clone());
-                        recipients.extend(system.admin_recipients.clone());
+        if let Some(hm_configs) = &self.home_manager {
+            for config in hm_configs.values() {
+                for system in config.values() {
+                    for file in system.files.values() {
+                        if source == file.source {
+                            recipients.extend(file.recipients.clone());
+                            recipients.extend(system.admin_recipients.clone());
+                        }
                     }
                 }
             }
         }
+
+        if let Some(ds_configs) = &self.dev_shells {
+            for config in ds_configs.values() {
+                for system in config.values() {
+                    for file in system.files.values() {
+                        if source == file.source {
+                            recipients.extend(file.recipients.clone());
+                            recipients.extend(system.admin_recipients.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        recipients
+    }
+
+    fn recipients_for_file(
+        &self,
+        source: &Path,
+        policy: PqcPolicy,
+    ) -> Result<ResolvedRecipients, String> {
+        let recipients = self.recipient_strings_for_file(source);
 
         if !recipients.is_empty() {
-            eprintln!("Recipients for {}:", source.display());
+            let status = FilePqcStatus::from_recipients(recipients.iter().map(String::as_str));
+            eprintln!("Recipients for {} [{}]:", source.display(), status.label());
             for recipient in &recipients {
-                eprintln!(" - {}", recipient);
+                let kind = classify_recipient(recipient);
+                eprintln!(
+                    " - [{}] {}",
+                    kind.label(),
+                    format_recipient(recipient, false)
+                );
             }
         }
 
-        let mut boxed_recipients: Vec<Box<dyn Recipient + Send>> = vec![];
-        for r in &recipients {
-            if r.starts_with("age1") {
-                boxed_recipients.push(Box::new(age::x25519::Recipient::from_str(r).unwrap()))
-            } else {
-                boxed_recipients.push(Box::new(age::ssh::Recipient::from_str(r).unwrap()))
-            }
-        }
-        boxed_recipients
+        let raw: Vec<String> = recipients.into_iter().collect();
+        parse_recipients(&raw, policy)
     }
+}
+
+fn parse_recipients(raw: &[String], policy: PqcPolicy) -> Result<ResolvedRecipients, String> {
+    if raw.is_empty() {
+        return Ok(ResolvedRecipients {
+            raw: Vec::new(),
+            parsed: Vec::new(),
+        });
+    }
+
+    policy.check_encrypt_recipients(raw)?;
+
+    let mut stdin_guard = StdinGuard::new(true);
+    let parsed = read_recipients(raw.to_vec(), vec![], vec![], None, &mut stdin_guard)
+        .map_err(|e| format!("Failed to parse recipients: {}", e))?;
+
+    Ok(ResolvedRecipients {
+        raw: raw.to_vec(),
+        parsed,
+    })
 }
 
 fn update_edited_plaintext(
@@ -413,16 +835,40 @@ fn plaintext_name_parts(ciphertext: &Path) -> (String, String) {
     (stem.to_string(), extension.to_string())
 }
 
-fn main() {
-    let cwd = std::env::current_dir().unwrap();
+fn require_project_root(cwd: &Path) -> PathBuf {
     let config = Config { root_pattern: None };
-    let project_root = find_project_root(cwd.clone(), config);
-    if project_root.is_none() {
-        panic!("Could not find project root, are you in a project?");
+    match find_project_root(cwd.to_path_buf(), config) {
+        Some(project_root) => project_root,
+        None => {
+            eprintln!("Could not find project root, are you in a project?");
+            std::process::exit(1);
+        }
     }
-    let project_root = project_root.unwrap();
+}
 
+fn main() {
     let cli = Cli::parse();
+
+    let policy = match PqcPolicy::from_env() {
+        Ok(policy) => policy,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    if let Commands::Keygen {
+        output,
+        public_key,
+        force,
+    } = &cli.command
+    {
+        if let Err(e) = run_keygen(output.as_deref(), public_key.as_deref(), *force) {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let identities = identity_files(&cli);
 
@@ -433,6 +879,8 @@ fn main() {
             plaintext,
             ciphertext,
         } => {
+            let cwd = std::env::current_dir().unwrap();
+            let project_root = require_project_root(&cwd);
             let cache: CacheFile = load_cache_file(&project_root);
             let data = if plaintext.display().to_string() == "-" {
                 let mut buffer = String::new();
@@ -444,12 +892,30 @@ fn main() {
                 eprintln!("plaintext does not exist at {:?}, aborting", plaintext);
                 return;
             };
-            let recipients = cache.recipients_for_file(ciphertext);
-            if recipients.is_empty() {
+            let recipients = match cache.recipients_for_file(ciphertext, policy) {
+                Ok(recipients) => recipients,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            if recipients.parsed.is_empty() {
                 eprintln!("No recipients found for {:?}", ciphertext);
                 return;
             }
-            let ciphertext_data = ciphertext_from_plaintext_buffer(&data, recipients);
+            let ciphertext_data = match ciphertext_from_plaintext_buffer(&data, &recipients, policy)
+            {
+                Ok((ciphertext_data, warning)) => {
+                    if let Some(warning) = warning {
+                        eprintln!("{}", warning);
+                    }
+                    ciphertext_data
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            };
             if let Some(parent) = ciphertext.parent() {
                 std::fs::create_dir_all(parent).unwrap();
             }
@@ -461,10 +927,12 @@ fn main() {
             plaintext,
         } => {
             if plaintext.display().to_string() == "-" {
-                let plaintext_data = plaintext_from_ciphertext_source(ciphertext, identities);
+                let plaintext_data =
+                    plaintext_from_ciphertext_source(ciphertext, &identities, policy);
                 std::io::stdout().write_all(&plaintext_data).unwrap();
             } else {
-                let plaintext_data = plaintext_from_ciphertext_source(ciphertext, identities);
+                let plaintext_data =
+                    plaintext_from_ciphertext_source(ciphertext, &identities, policy);
                 if plaintext_data.is_empty() {
                     eprintln!("plaintext is empty, not writing to {:?}", plaintext);
                     return;
@@ -474,16 +942,41 @@ fn main() {
             }
         }
         Commands::Textconv { ciphertext } => {
-            let plaintext_data = plaintext_from_ciphertext_source(ciphertext, identities);
+            let plaintext_data = plaintext_from_ciphertext_source(ciphertext, &identities, policy);
             std::io::stdout().write_all(&plaintext_data).unwrap();
         }
         Commands::Rekey { ciphertext } => {
+            let cwd = std::env::current_dir().unwrap();
+            let project_root = require_project_root(&cwd);
             let cache: CacheFile = load_cache_file(&project_root);
             if let Some(ciphertext_path) = ciphertext {
                 // Rekey single file
-                let plaintext_data = plaintext_from_ciphertext_source(ciphertext_path, identities);
-                let recipients = cache.recipients_for_file(ciphertext_path);
-                let ciphertext_data = ciphertext_from_plaintext_buffer(&plaintext_data, recipients);
+                let recipients = match cache.recipients_for_file(ciphertext_path, policy) {
+                    Ok(recipients) => recipients,
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        std::process::exit(1);
+                    }
+                };
+                if recipients.parsed.is_empty() {
+                    eprintln!("No recipients found for {:?}", ciphertext_path);
+                    std::process::exit(1);
+                }
+                let plaintext_data =
+                    plaintext_from_ciphertext_source(ciphertext_path, &identities, policy);
+                let ciphertext_data =
+                    match ciphertext_from_plaintext_buffer(&plaintext_data, &recipients, policy) {
+                        Ok((ciphertext_data, warning)) => {
+                            if let Some(warning) = warning {
+                                eprintln!("{}", warning);
+                            }
+                            ciphertext_data
+                        }
+                        Err(e) => {
+                            eprintln!("Error: {}", e);
+                            std::process::exit(1);
+                        }
+                    };
                 std::fs::write(ciphertext_path, ciphertext_data).unwrap();
                 eprintln!("Rekeyed ciphertext at {:?}", ciphertext_path);
             } else {
@@ -492,7 +985,7 @@ fn main() {
 
                 // Collect all files from flake config
                 if let Some(flake_config) = &cache.flake {
-                    for (_, file) in &flake_config.files {
+                    for file in flake_config.files.values() {
                         if file.source.exists() {
                             files_to_rekey.push(file.source.clone());
                         }
@@ -501,8 +994,8 @@ fn main() {
 
                 // Collect all files from nixos configs
                 if let Some(nixos_configs) = &cache.nixos {
-                    for (_, config) in nixos_configs {
-                        for (_, file) in &config.files {
+                    for config in nixos_configs.values() {
+                        for file in config.files.values() {
                             if file.source.exists() {
                                 files_to_rekey.push(file.source.clone());
                             }
@@ -512,8 +1005,8 @@ fn main() {
 
                 // Collect all files from darwin configs
                 if let Some(darwin_configs) = &cache.darwin {
-                    for (_, config) in darwin_configs {
-                        for (_, file) in &config.files {
+                    for config in darwin_configs.values() {
+                        for file in config.files.values() {
                             if file.source.exists() {
                                 files_to_rekey.push(file.source.clone());
                             }
@@ -523,9 +1016,9 @@ fn main() {
 
                 // Collect all files from home_manager configs
                 if let Some(home_manager_configs) = &cache.home_manager {
-                    for (_, config) in home_manager_configs {
-                        for (_, system) in config {
-                            for (_, file) in &system.files {
+                    for config in home_manager_configs.values() {
+                        for system in config.values() {
+                            for file in system.files.values() {
                                 if file.source.exists() {
                                     files_to_rekey.push(file.source.clone());
                                 }
@@ -536,9 +1029,9 @@ fn main() {
 
                 // Collect all files from dev_shells configs
                 if let Some(dev_shells_configs) = &cache.dev_shells {
-                    for (_, config) in dev_shells_configs {
-                        for (_, system) in config {
-                            for (_, file) in &system.files {
+                    for config in dev_shells_configs.values() {
+                        for system in config.values() {
+                            for file in system.files.values() {
                                 if file.source.exists() {
                                     files_to_rekey.push(file.source.clone());
                                 }
@@ -560,31 +1053,59 @@ fn main() {
 
                 for file_path in files_to_rekey {
                     eprintln!("Rekeying {:?}", file_path);
-                    let plaintext_data =
-                        plaintext_from_ciphertext_source(&file_path, identities.clone());
-                    let recipients = cache.recipients_for_file(&file_path);
-                    if recipients.is_empty() {
+                    let recipients = match cache.recipients_for_file(&file_path, policy) {
+                        Ok(recipients) => recipients,
+                        Err(e) => {
+                            eprintln!("Error: {}", e);
+                            std::process::exit(1);
+                        }
+                    };
+                    if recipients.parsed.is_empty() {
                         eprintln!("No recipients found for {:?}, skipping", file_path);
                         continue;
                     }
-                    let ciphertext_data =
-                        ciphertext_from_plaintext_buffer(&plaintext_data, recipients);
+                    let plaintext_data =
+                        plaintext_from_ciphertext_source(&file_path, &identities, policy);
+                    let ciphertext_data = match ciphertext_from_plaintext_buffer(
+                        &plaintext_data,
+                        &recipients,
+                        policy,
+                    ) {
+                        Ok((ciphertext_data, warning)) => {
+                            if let Some(warning) = warning {
+                                eprintln!("{}", warning);
+                            }
+                            ciphertext_data
+                        }
+                        Err(e) => {
+                            eprintln!("Error: {}", e);
+                            std::process::exit(1);
+                        }
+                    };
                     std::fs::write(&file_path, ciphertext_data).unwrap();
                     eprintln!("Rekeyed ciphertext at {:?}", file_path);
                 }
             }
         }
         Commands::Edit { ciphertext } => {
+            let cwd = std::env::current_dir().unwrap();
+            let project_root = require_project_root(&cwd);
             let cache: CacheFile = load_cache_file(&project_root);
-            let recipients = cache.recipients_for_file(ciphertext);
-            if recipients.is_empty() {
+            let recipients = match cache.recipients_for_file(ciphertext, policy) {
+                Ok(recipients) => recipients,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            if recipients.parsed.is_empty() {
                 eprintln!("No recipients found, unable to edit.");
                 std::process::exit(1);
             }
 
             let ciphertext_path = absolute_path(&project_root, ciphertext);
             let original_plaintext_data =
-                plaintext_from_ciphertext_source(&ciphertext_path, identities.clone());
+                plaintext_from_ciphertext_source(&ciphertext_path, &identities, policy);
             let t = match PlaintextTempFile::new(&ciphertext_path, None) {
                 Ok(t) => t,
                 Err(e) => {
@@ -597,7 +1118,7 @@ fn main() {
                 "Opening plaintext in editor: {}",
                 get_editor().unwrap().display()
             );
-            edit_file(&t.path()).unwrap();
+            edit_file(t.path()).unwrap();
             let plaintext_data = std::fs::read(t.path()).unwrap();
             if plaintext_data.is_empty() {
                 eprintln!(
@@ -616,11 +1137,27 @@ fn main() {
                 );
                 return;
             }
-            let ciphertext_data = ciphertext_from_plaintext_buffer(&plaintext_data, recipients);
+            let ciphertext_data =
+                match ciphertext_from_plaintext_buffer(&plaintext_data, &recipients, policy) {
+                    Ok((ciphertext_data, warning)) => {
+                        if let Some(warning) = warning {
+                            eprintln!("{}", warning);
+                        }
+                        ciphertext_data
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        std::process::exit(1);
+                    }
+                };
             let ciphertext_temp = temp_file::with_contents(&ciphertext_data);
 
-            // Verify we can decrypt the new ciphertext
-            plaintext_from_ciphertext_source(ciphertext_temp.path(), identities);
+            // Verify we can decrypt the new ciphertext (suppress duplicate PQC warning)
+            let verify_policy = PqcPolicy {
+                required: policy.required,
+                warnings: PqcWarnings::Silence,
+            };
+            plaintext_from_ciphertext_source(ciphertext_temp.path(), &identities, verify_policy);
 
             if let Some(parent) = ciphertext_path.parent() {
                 std::fs::create_dir_all(parent).unwrap();
@@ -640,9 +1177,17 @@ fn main() {
             }
         }
         Commands::Merge { ciphertext } => {
+            let cwd = std::env::current_dir().unwrap();
+            let project_root = require_project_root(&cwd);
             let cache: CacheFile = load_cache_file(&project_root);
-            let recipients = cache.recipients_for_file(ciphertext);
-            if recipients.is_empty() {
+            let recipients = match cache.recipients_for_file(ciphertext, policy) {
+                Ok(recipients) => recipients,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            if recipients.parsed.is_empty() {
                 eprintln!("No recipients found for {:?}", ciphertext);
                 return;
             }
@@ -705,22 +1250,22 @@ fn main() {
                 // For merge conflicts
                 let ours = Command::new("git")
                     .current_dir(&project_root)
-                    .args(&["show", &format!("HEAD:{}", relative_path.display())])
+                    .args(["show", &format!("HEAD:{}", relative_path.display())])
                     .output();
                 let theirs = Command::new("git")
                     .current_dir(&project_root)
-                    .args(&["show", &format!("MERGE_HEAD:{}", relative_path.display())])
+                    .args(["show", &format!("MERGE_HEAD:{}", relative_path.display())])
                     .output();
                 (ours, theirs)
             } else {
                 // For rebase conflicts - use git index stages
                 let ours = Command::new("git")
                     .current_dir(&project_root)
-                    .args(&["show", &format!(":2:{}", relative_path.display())])
+                    .args(["show", &format!(":2:{}", relative_path.display())])
                     .output();
                 let theirs = Command::new("git")
                     .current_dir(&project_root)
-                    .args(&["show", &format!(":3:{}", relative_path.display())])
+                    .args(["show", &format!(":3:{}", relative_path.display())])
                     .output();
                 (ours, theirs)
             };
@@ -731,7 +1276,7 @@ fn main() {
                     Some(
                         Command::new("git")
                             .current_dir(&project_root)
-                            .args(&["show", &format!("HEAD~1:{}", relative_path.display())])
+                            .args(["show", &format!("HEAD~1:{}", relative_path.display())])
                             .output(),
                     )
                 } else {
@@ -739,7 +1284,7 @@ fn main() {
                     Some(
                         Command::new("git")
                             .current_dir(&project_root)
-                            .args(&["show", &format!("HEAD:{}", relative_path.display())])
+                            .args(["show", &format!("HEAD:{}", relative_path.display())])
                             .output(),
                     )
                 }
@@ -754,7 +1299,7 @@ fn main() {
                     Some(
                         Command::new("git")
                             .current_dir(&project_root)
-                            .args(&[
+                            .args([
                                 "show",
                                 &format!("$(cat .git/MERGE_HEAD):{}", relative_path.display()),
                             ])
@@ -774,7 +1319,7 @@ fn main() {
                             Some(
                                 Command::new("git")
                                     .current_dir(&project_root)
-                                    .args(&[
+                                    .args([
                                         "show",
                                         &format!("{}:{}", commit_hash, relative_path.display()),
                                     ])
@@ -882,9 +1427,9 @@ fn main() {
 
             // Decrypt both versions
             let ours_plaintext =
-                plaintext_from_ciphertext_source(ours_temp.path(), identities.clone());
+                plaintext_from_ciphertext_source(ours_temp.path(), &identities, policy);
             let theirs_plaintext =
-                plaintext_from_ciphertext_source(theirs_temp.path(), identities.clone());
+                plaintext_from_ciphertext_source(theirs_temp.path(), &identities, policy);
 
             if ours_plaintext.is_empty() || theirs_plaintext.is_empty() {
                 eprintln!("Failed to decrypt one or both conflicting versions");
@@ -914,7 +1459,7 @@ fn main() {
 
             // Try to merge using git merge-file
             let merge_result = Command::new("git")
-                .args(&[
+                .args([
                     "merge-file",
                     "-p",
                     ours_plain_temp.path().to_str().unwrap(),
@@ -991,7 +1536,7 @@ fn main() {
             // Show diff between ours and theirs
             eprintln!("Differences between conflicting versions:");
             let diff_result = Command::new("diff")
-                .args(&[
+                .args([
                     "-u",
                     ours_plain_temp.path().to_str().unwrap(),
                     theirs_plain_temp.path().to_str().unwrap(),
@@ -1053,7 +1598,7 @@ fn main() {
             // Show how the final result compares to each original version
             eprintln!("Changes from ours version to final result:");
             let ours_to_final_diff = Command::new("diff")
-                .args(&[
+                .args([
                     "-u",
                     ours_plain_temp.path().to_str().unwrap(),
                     merged_temp.path().to_str().unwrap(),
@@ -1076,7 +1621,7 @@ fn main() {
 
             eprintln!("Changes from theirs version to final result:");
             let theirs_to_final_diff = Command::new("diff")
-                .args(&[
+                .args([
                     "-u",
                     theirs_plain_temp.path().to_str().unwrap(),
                     merged_temp.path().to_str().unwrap(),
@@ -1100,7 +1645,19 @@ fn main() {
             eprintln!("====================\n");
 
             // Encrypt the merged result
-            let merged_ciphertext = ciphertext_from_plaintext_buffer(&merged_plaintext, recipients);
+            let merged_ciphertext =
+                match ciphertext_from_plaintext_buffer(&merged_plaintext, &recipients, policy) {
+                    Ok((merged_ciphertext, warning)) => {
+                        if let Some(warning) = warning {
+                            eprintln!("{}", warning);
+                        }
+                        merged_ciphertext
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        std::process::exit(1);
+                    }
+                };
             std::fs::write(ciphertext, merged_ciphertext).unwrap();
             eprintln!(
                 "Successfully resolved merge conflicts and wrote to {:?}",
@@ -1108,10 +1665,13 @@ fn main() {
             );
         }
         Commands::Diff { vcs, from, files } => {
+            let cwd = std::env::current_dir().unwrap();
+            let project_root = require_project_root(&cwd);
             if let Err(e) = show_secret_diff(
                 &project_root,
                 &cwd,
-                identities,
+                &identities,
+                policy,
                 *vcs,
                 from.as_deref(),
                 files,
@@ -1120,12 +1680,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::List => {
+        Commands::List { full } => {
+            let cwd = std::env::current_dir().unwrap();
+            let project_root = require_project_root(&cwd);
             let cache: CacheFile = load_cache_file(&project_root);
             let mut files: BTreeMap<PathBuf, BTreeSet<(char, String)>> = BTreeMap::new();
 
             if let Some(flake_config) = &cache.flake {
-                for (_, file) in &flake_config.files {
+                for file in flake_config.files.values() {
                     let entry = files.entry(file.source.clone()).or_default();
                     for r in &flake_config.admin_recipients {
                         entry.insert(('F', r.clone()));
@@ -1137,8 +1699,8 @@ fn main() {
             }
 
             if let Some(nixos_configs) = &cache.nixos {
-                for (_, config) in nixos_configs {
-                    for (_, file) in &config.files {
+                for config in nixos_configs.values() {
+                    for file in config.files.values() {
                         let entry = files.entry(file.source.clone()).or_default();
                         for r in &config.admin_recipients {
                             entry.insert(('N', r.clone()));
@@ -1151,8 +1713,8 @@ fn main() {
             }
 
             if let Some(darwin_configs) = &cache.darwin {
-                for (_, config) in darwin_configs {
-                    for (_, file) in &config.files {
+                for config in darwin_configs.values() {
+                    for file in config.files.values() {
                         let entry = files.entry(file.source.clone()).or_default();
                         for r in &config.admin_recipients {
                             entry.insert(('M', r.clone()));
@@ -1165,9 +1727,9 @@ fn main() {
             }
 
             if let Some(hm_configs) = &cache.home_manager {
-                for (_, config) in hm_configs {
-                    for (_, system) in config {
-                        for (_, file) in &system.files {
+                for config in hm_configs.values() {
+                    for system in config.values() {
+                        for file in system.files.values() {
                             let entry = files.entry(file.source.clone()).or_default();
                             for r in &system.admin_recipients {
                                 entry.insert(('H', r.clone()));
@@ -1181,9 +1743,9 @@ fn main() {
             }
 
             if let Some(ds_configs) = &cache.dev_shells {
-                for (_, config) in ds_configs {
-                    for (_, system) in config {
-                        for (_, file) in &system.files {
+                for config in ds_configs.values() {
+                    for system in config.values() {
+                        for file in system.files.values() {
                             let entry = files.entry(file.source.clone()).or_default();
                             for r in &system.admin_recipients {
                                 entry.insert(('D', r.clone()));
@@ -1204,16 +1766,47 @@ fn main() {
             println!(
                 "Legend: F=Flake, N=NixOS, M=macOS/Darwin, H=Home Manager, D=Dev Shell, R=File Recipient"
             );
+            println!(
+                "Status: [pq]=post-quantum, [legacy]=non-PQ, [plugin]=plugin, [mixed - INVALID]=cannot mix PQ and legacy"
+            );
             println!();
+
+            let mut mixed_files = Vec::new();
             for (path, recipients) in &files {
-                println!("{}", path.display());
-                for (kind, recipient) in recipients {
-                    println!("  {} {}", kind, recipient);
+                let status = FilePqcStatus::from_recipients(
+                    recipients.iter().map(|(_, recipient)| recipient.as_str()),
+                );
+                if status == FilePqcStatus::Mixed {
+                    mixed_files.push(path.clone());
+                }
+                println!("{} [{}]", path.display(), status.label());
+                for (source_kind, recipient) in recipients {
+                    let key_kind = classify_recipient(recipient);
+                    println!(
+                        "  {} [{}] {}",
+                        source_kind,
+                        key_kind.label(),
+                        format_recipient(recipient, *full)
+                    );
                 }
                 println!();
             }
+
+            if !mixed_files.is_empty() {
+                eprintln!(
+                    "Warning: {} file(s) mix post-quantum and legacy non-PQ recipients and cannot be encrypted until all recipients are post-quantum. See {}",
+                    mixed_files.len(),
+                    PQ_WARNING_URL
+                );
+                for path in &mixed_files {
+                    eprintln!("  - {}", path.display());
+                }
+            }
         }
+        Commands::Keygen { .. } => unreachable!("handled before identity lookup"),
         Commands::Cache => {
+            let cwd = std::env::current_dir().unwrap();
+            let project_root = require_project_root(&cwd);
             let cache_path = cache_file_path(&project_root);
             generate_cache_file(&project_root, &cache_path);
         }
@@ -1223,7 +1816,8 @@ fn main() {
 fn show_secret_diff(
     project_root: &Path,
     cwd: &Path,
-    identities: Vec<String>,
+    identities: &IdentitySources,
+    policy: PqcPolicy,
     vcs_arg: VcsArg,
     from: Option<&str>,
     files: &[PathBuf],
@@ -1262,22 +1856,27 @@ fn show_secret_diff(
 
         let old_plaintext = if old_is_age {
             let ciphertext = old_ciphertext.as_deref().unwrap();
-            decrypt_ciphertext_buffer(ciphertext, &identities).map_err(|e| {
-                format!(
-                    "Failed to decrypt {} at {}: {}",
-                    path.display(),
-                    base_rev,
-                    e
-                )
-            })?
+            let (plaintext, warning) = decrypt_ciphertext_buffer(ciphertext, identities, policy)
+                .map_err(|e| {
+                    format!(
+                        "Failed to decrypt {} at {}: {}",
+                        path.display(),
+                        base_rev,
+                        e
+                    )
+                })?;
+            if let Some(warning) = warning {
+                eprintln!("{}: {}", path.display(), warning);
+            }
+            plaintext
         } else {
             Vec::new()
         };
 
         let new_plaintext = if new_is_age {
             let ciphertext = new_ciphertext.as_deref().unwrap();
-            decrypt_ciphertext_buffer(ciphertext, &identities).map_err(
-                |e| match diff_target_rev(vcs) {
+            let (plaintext, warning) = decrypt_ciphertext_buffer(ciphertext, identities, policy)
+                .map_err(|e| match diff_target_rev(vcs) {
                     Some(revision) => format!(
                         "Failed to decrypt {} at {}: {}",
                         path.display(),
@@ -1285,8 +1884,11 @@ fn show_secret_diff(
                         e
                     ),
                     None => format!("Failed to decrypt current {}: {}", path.display(), e),
-                },
-            )?
+                })?;
+            if let Some(warning) = warning {
+                eprintln!("{}: {}", path.display(), warning);
+            }
+            plaintext
         } else {
             Vec::new()
         };
@@ -1587,15 +2189,45 @@ fn looks_like_age_ciphertext(contents: &[u8]) -> bool {
         || trimmed.starts_with(b"age-encryption.org/v1")
 }
 
-fn decrypt_ciphertext_buffer(contents: &[u8], identities: &[String]) -> Result<Vec<u8>, String> {
+#[derive(Clone, Debug, Default)]
+struct IdentitySources {
+    explicit: Vec<String>,
+    defaults: Vec<String>,
+}
+
+fn load_identities(sources: &IdentitySources) -> Result<Vec<Box<dyn Identity>>, String> {
+    let mut loaded: Vec<Box<dyn Identity>> = Vec::new();
+
+    if !sources.explicit.is_empty() {
+        let mut stdin_guard = StdinGuard::new(true);
+        let explicit = read_identities(sources.explicit.clone(), Some(30), &mut stdin_guard)
+            .map_err(|e| format!("Failed to read identities: {}", e))?;
+        loaded.extend(explicit);
+    }
+
+    for path in &sources.defaults {
+        let mut stdin_guard = StdinGuard::new(true);
+        if let Ok(default_ids) = read_identities(vec![path.clone()], Some(30), &mut stdin_guard) {
+            loaded.extend(default_ids);
+        }
+    }
+
+    Ok(loaded)
+}
+
+fn decrypt_ciphertext_buffer(
+    contents: &[u8],
+    identities: &IdentitySources,
+    policy: PqcPolicy,
+) -> Result<(Vec<u8>, Option<String>), String> {
     let armor_reader = ArmoredReader::new(contents);
     let decryptor =
         age::Decryptor::new(armor_reader).map_err(|e| format!("Invalid age ciphertext: {}", e))?;
 
+    let warning = policy.check_decrypt_header(&decryptor)?;
+
     let mut decrypted = vec![];
-    let mut stdin_guard = StdinGuard::new(true);
-    let identity = read_identities(identities.to_vec(), Some(30), &mut stdin_guard)
-        .map_err(|e| format!("Failed to read identities: {}", e))?;
+    let identity = load_identities(identities)?;
     let identity_refs: Vec<&dyn Identity> = identity.iter().map(|i| i.as_ref()).collect();
     let mut reader = decryptor
         .decrypt(identity_refs.into_iter())
@@ -1604,7 +2236,7 @@ fn decrypt_ciphertext_buffer(contents: &[u8], identities: &[String]) -> Result<V
         .read_to_end(&mut decrypted)
         .map_err(|e| format!("Failed to decrypt ciphertext: {}", e))?;
 
-    Ok(decrypted)
+    Ok((decrypted, warning))
 }
 
 fn print_plaintext_diff(
@@ -1645,11 +2277,15 @@ fn print_plaintext_diff(
     Ok(true)
 }
 
-fn cache_file_path(project_root: &Path) -> PathBuf {
+fn cache_file_hash(project_root: &Path) -> String {
     let mut hasher = Sha3_256::new();
     hasher.update(project_root.to_string_lossy().as_bytes());
     let hash = hasher.finalize();
-    let hash = format!("{:x}", hash)[..8].to_string();
+    hash[..4].iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn cache_file_path(project_root: &Path) -> PathBuf {
+    let hash = cache_file_hash(project_root);
     let dir = cache_dir().unwrap();
     if !dir.exists() {
         std::fs::create_dir_all(&dir).unwrap();
@@ -1657,23 +2293,78 @@ fn cache_file_path(project_root: &Path) -> PathBuf {
     dir.join(format!("arcanum-{}.json", hash))
 }
 
-fn identity_files(cli: &Cli) -> Vec<String> {
-    let mut identities = vec![];
+fn default_identity_candidates(
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+
+    if let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty()) {
+        push_unique(xdg.join("age/keys.txt"));
+        push_unique(xdg.join("arcanum/key.txt"));
+    }
+
+    if let Some(home) = home_dir {
+        push_unique(home.join(".config/age/keys.txt"));
+        push_unique(home.join(".config/arcanum/key.txt"));
+    }
+
+    if let Some(cfg) = config_dir {
+        push_unique(cfg.join("age/keys.txt"));
+        push_unique(cfg.join("arcanum/key.txt"));
+    }
+
+    if let Some(home) = home_dir {
+        push_unique(home.join(".ssh/id_ed25519"));
+        push_unique(home.join(".ssh/id_rsa"));
+    }
+
+    candidates
+}
+
+fn identity_files(cli: &Cli) -> IdentitySources {
+    let mut explicit = Vec::new();
     for identity in &cli.identity {
         if identity.exists() {
-            identities.push(identity.clone().display().to_string());
+            let s = identity.display().to_string();
+            if !explicit.contains(&s) {
+                explicit.push(s);
+            }
+        } else {
+            eprintln!(
+                "Warning: identity file does not exist: {}",
+                identity.display()
+            );
         }
     }
-    let default_identities = vec![
-        dirs::home_dir().unwrap().join(".ssh/id_ed25519"),
-        dirs::home_dir().unwrap().join(".ssh/id_rsa"),
-    ];
-    for identity in default_identities {
-        if identity.exists() {
-            identities.push(identity.display().to_string());
+
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home_dir = dirs::home_dir();
+    let config_dir = dirs::config_dir();
+
+    let mut defaults = Vec::new();
+    for candidate in default_identity_candidates(
+        home_dir.as_deref(),
+        xdg_config_home.as_deref(),
+        config_dir.as_deref(),
+    ) {
+        if candidate.exists() {
+            let s = candidate.display().to_string();
+            if !explicit.contains(&s) && !defaults.contains(&s) {
+                defaults.push(s);
+            }
         }
     }
-    identities
+
+    IdentitySources { explicit, defaults }
 }
 
 fn load_cache_file(project_root: &Path) -> CacheFile {
@@ -1708,52 +2399,220 @@ fn generate_cache_file(project_root: &Path, cache: &Path) -> CacheFile {
     cache_file
 }
 
-fn plaintext_from_ciphertext_source(source: &Path, identities: Vec<String>) -> Vec<u8> {
-    let contents = if source.exists() {
-        let encrypted = std::fs::read(source).unwrap();
-        let armor_reader = ArmoredReader::new(&encrypted[..]);
-        let decryptor = age::Decryptor::new(armor_reader).unwrap();
+fn plaintext_from_ciphertext_source(
+    source: &Path,
+    identities: &IdentitySources,
+    policy: PqcPolicy,
+) -> Vec<u8> {
+    if !source.exists() {
+        eprintln!("ciphertext does not exist: {:?}", source);
+        return vec![];
+    }
 
-        let mut decrypted = vec![];
-        let mut stdin_guard = StdinGuard::new(true);
-        let identity = read_identities(identities, Some(30), &mut stdin_guard).unwrap();
-        let identity_refs: Vec<&dyn Identity> = identity.iter().map(|i| i.as_ref()).collect();
-        let reader = decryptor.decrypt(identity_refs.into_iter());
-        if reader.is_err() {
-            eprintln!("You do not have an identity able to decrypt this file. Exiting.");
+    let encrypted = std::fs::read(source).unwrap();
+    match decrypt_ciphertext_buffer(&encrypted, identities, policy) {
+        Ok((decrypted, warning)) => {
+            if let Some(warning) = warning {
+                eprintln!("{}", warning);
+            }
+            decrypted
+        }
+        Err(e) => {
+            eprintln!("Error: {}", e);
             std::process::exit(1);
         }
-        let mut reader = reader.unwrap();
-        reader.read_to_end(&mut decrypted).unwrap();
-
-        decrypted
-    } else {
-        eprintln!("ciphertext does not exist: {:?}", source);
-        vec![]
-    };
-    contents
+    }
 }
 
 fn ciphertext_from_plaintext_buffer(
     plaintext: &[u8],
-    recipients: Vec<Box<dyn Recipient + Send>>,
-) -> Vec<u8> {
+    recipients: &ResolvedRecipients,
+    policy: PqcPolicy,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    policy.check_encrypt_recipients(&recipients.raw)?;
+
     let recipient_refs: Vec<&dyn Recipient> = recipients
+        .parsed
         .iter()
         .map(|r| {
             let boxed_ref: &(dyn Recipient + Send) = r.as_ref();
             boxed_ref as &dyn Recipient
         })
         .collect();
-    let encryptor = age::Encryptor::with_recipients(recipient_refs.iter().copied()).unwrap();
+    let encryptor = age::Encryptor::with_recipients(recipient_refs.iter().copied()).map_err(|e| {
+        match e {
+            EncryptError::IncompatibleRecipients { .. } => format!(
+                "Cannot combine incompatible recipient types in the same file (for example, post-quantum and non-post-quantum recipients). See {}",
+                PQ_WARNING_URL
+            ),
+            other => format!("Failed to initialize encryptor: {}", other),
+        }
+    })?;
     let mut encrypted = vec![];
     let mut armored_writer =
-        age::armor::ArmoredWriter::wrap_output(&mut encrypted, Format::AsciiArmor).unwrap();
-    let mut writer = encryptor.wrap_output(&mut armored_writer).unwrap();
-    writer.write_all(plaintext).unwrap();
-    writer.finish().unwrap();
-    armored_writer.finish().unwrap();
-    encrypted
+        age::armor::ArmoredWriter::wrap_output(&mut encrypted, Format::AsciiArmor)
+            .map_err(|e| format!("Failed to initialize armored writer: {}", e))?;
+    let mut writer = encryptor
+        .wrap_output(&mut armored_writer)
+        .map_err(|e| format!("Failed to write encrypted header: {}", e))?;
+    writer
+        .write_all(plaintext)
+        .map_err(|e| format!("Failed to encrypt plaintext: {}", e))?;
+    writer
+        .finish()
+        .map_err(|e| format!("Failed to finish encryption: {}", e))?;
+    armored_writer
+        .finish()
+        .map_err(|e| format!("Failed to finish armored output: {}", e))?;
+
+    let decryptor = age::Decryptor::new(ArmoredReader::new(&encrypted[..]))
+        .map_err(|e| format!("Failed to inspect encrypted header: {}", e))?;
+    let has_legacy_tag = KNOWN_LEGACY_STANZA_TAGS
+        .iter()
+        .any(|tag| decryptor.has_recipient_stanza_tag(tag) == Some(true));
+    let has_pq_tag = KNOWN_PQ_STANZA_TAGS
+        .iter()
+        .any(|tag| decryptor.has_recipient_stanza_tag(tag) == Some(true));
+    let all_postquantum = !has_legacy_tag && has_pq_tag;
+
+    let warning = policy.check_encrypt_labels(all_postquantum, &recipients.raw)?;
+    Ok((encrypted, warning))
+}
+
+fn format_utc_timestamp(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, month, day, hour, minute, second
+    )
+}
+
+fn write_secret_output(path: &Path, contents: &[u8], force: bool) -> Result<(), String> {
+    if path.exists() && !force {
+        return Err(format!(
+            "Refusing to overwrite existing file {} (use --force to overwrite)",
+            path.display()
+        ));
+    }
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if force {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("Failed to create {}: {}", path.display(), e))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to set permissions on {}: {}", path.display(), e))?;
+    }
+
+    file.write_all(contents)
+        .map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
+    Ok(())
+}
+
+fn run_keygen(
+    output: Option<&Path>,
+    public_key_from: Option<&Path>,
+    force: bool,
+) -> Result<(), String> {
+    if let Some(identity_path) = public_key_from {
+        let identity_file = age::IdentityFile::from_file(identity_path.display().to_string())
+            .map_err(|e| {
+                format!(
+                    "Failed to read identity file {}: {}",
+                    identity_path.display(),
+                    e
+                )
+            })?;
+        let mut buf = Vec::new();
+        identity_file
+            .write_recipients_file(&mut buf)
+            .map_err(|e| format!("Failed to derive public key(s): {}", e))?;
+
+        if let Some(out_path) = output {
+            if out_path.exists() && !force {
+                return Err(format!(
+                    "Refusing to overwrite existing file {} (use --force to overwrite)",
+                    out_path.display()
+                ));
+            }
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!("Failed to create directory {}: {}", parent.display(), e)
+                })?;
+            }
+            std::fs::write(out_path, &buf)
+                .map_err(|e| format!("Failed to write {}: {}", out_path.display(), e))?;
+        } else {
+            std::io::stdout()
+                .write_all(&buf)
+                .map_err(|e| format!("Failed to write public key(s): {}", e))?;
+        }
+        return Ok(());
+    }
+
+    let identity = age::pq::Identity::generate();
+    let public_key = identity.to_public();
+    let created = format_utc_timestamp(SystemTime::now());
+    let secret = identity.to_string();
+    let rendered = format!(
+        "# created: {}\n# public key: {}\n{}\n",
+        created,
+        public_key,
+        secret.expose_secret()
+    );
+
+    if let Some(out_path) = output {
+        write_secret_output(out_path, rendered.as_bytes(), force)?;
+    } else {
+        std::io::stdout()
+            .write_all(rendered.as_bytes())
+            .map_err(|e| format!("Failed to write identity: {}", e))?;
+    }
+
+    eprintln!("Public key: {}", public_key);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1994,5 +2853,305 @@ mod tests {
         assert!(!reported.is_empty(), "child never reported its temp file");
         let leaked = PathBuf::from(String::from_utf8(reported).unwrap());
         assert!(!leaked.exists(), "{:?} survived the signal", leaked);
+    }
+
+    #[test]
+    fn pqc_policy_parses_env_values() {
+        assert_eq!(
+            PqcPolicy::from_values(None, None).unwrap(),
+            PqcPolicy {
+                required: PqcRequired::AllowInsecure,
+                warnings: PqcWarnings::Default,
+            }
+        );
+        assert_eq!(
+            PqcPolicy::from_values(Some("ALLOW_ONLY_DECRYPT"), Some("VERBOSE")).unwrap(),
+            PqcPolicy {
+                required: PqcRequired::AllowOnlyDecrypt,
+                warnings: PqcWarnings::Verbose,
+            }
+        );
+        assert_eq!(
+            PqcPolicy::from_values(Some("YES"), Some("SILENCE_I_KNOW_ITS_NOT_SAFE")).unwrap(),
+            PqcPolicy {
+                required: PqcRequired::Yes,
+                warnings: PqcWarnings::Silence,
+            }
+        );
+        assert!(PqcPolicy::from_values(Some("BOGUS"), None).is_err());
+        assert!(PqcPolicy::from_values(None, Some("BOGUS")).is_err());
+    }
+
+    #[test]
+    fn classify_recipient_identifies_pq_legacy_and_plugin_keys() {
+        let pq_key = age::pq::Identity::generate().to_public().to_string();
+        assert_eq!(classify_recipient(&pq_key), RecipientKind::Pq);
+        assert_eq!(
+            classify_recipient("age1tagpq1exampledata"),
+            RecipientKind::TagPq
+        );
+        assert_eq!(
+            classify_recipient("age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa"),
+            RecipientKind::LegacyX25519
+        );
+        assert_eq!(
+            classify_recipient(
+                "age1tag1qt8lw0ual6avlwmwatk888yqnmdamm7xfd0wak53ut6elz5c4swx2yqdj4e"
+            ),
+            RecipientKind::LegacyTag
+        );
+        assert_eq!(
+            classify_recipient(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5gspOWcPeO/Qol7NbmvKIN8iQtGBYqhtPWwJMLSpYo user@host"
+            ),
+            RecipientKind::LegacySsh
+        );
+        assert_eq!(
+            classify_recipient("age1yubikey1qf39example"),
+            RecipientKind::Plugin
+        );
+        assert_eq!(classify_recipient("not-a-key"), RecipientKind::Unknown);
+    }
+
+    #[test]
+    fn file_pqc_status_detects_pq_legacy_and_mixed_sets() {
+        let pq_key = age::pq::Identity::generate().to_public().to_string();
+        let legacy_ssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5gspOWcPeO/Qol7NbmvKIN8iQtGBYqhtPWwJMLSpYo user@host";
+        let legacy_age = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
+
+        assert_eq!(
+            FilePqcStatus::from_recipients([pq_key.as_str()]),
+            FilePqcStatus::PostQuantum
+        );
+        assert_eq!(
+            FilePqcStatus::from_recipients([legacy_ssh, legacy_age]),
+            FilePqcStatus::Legacy
+        );
+        assert_eq!(
+            FilePqcStatus::from_recipients([pq_key.as_str(), legacy_ssh]),
+            FilePqcStatus::Mixed
+        );
+    }
+
+    #[test]
+    fn format_recipient_abbreviates_long_pq_keys_unless_full() {
+        let pq_key = age::pq::Identity::generate().to_public().to_string();
+        let short = format_recipient(&pq_key, false);
+        assert!(short.starts_with("age1pq1"));
+        assert!(short.contains("..."));
+        assert!(short.len() < 40);
+        assert_eq!(format_recipient(&pq_key, true), pq_key);
+
+        let ssh_key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5gspOWcPeO/Qol7NbmvKIN8iQtGBYqhtPWwJMLSpYo";
+        assert_eq!(format_recipient(ssh_key, false), ssh_key);
+    }
+
+    #[test]
+    fn default_identity_candidates_prefer_age_and_arcanum_over_ssh() {
+        let candidates = default_identity_candidates(
+            Some(Path::new("/home/alice")),
+            Some(Path::new("/xdg/config")),
+            Some(Path::new("/home/alice/Library/Application Support")),
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/xdg/config/age/keys.txt"),
+                PathBuf::from("/xdg/config/arcanum/key.txt"),
+                PathBuf::from("/home/alice/.config/age/keys.txt"),
+                PathBuf::from("/home/alice/.config/arcanum/key.txt"),
+                PathBuf::from("/home/alice/Library/Application Support/age/keys.txt"),
+                PathBuf::from("/home/alice/Library/Application Support/arcanum/key.txt"),
+                PathBuf::from("/home/alice/.ssh/id_ed25519"),
+                PathBuf::from("/home/alice/.ssh/id_rsa"),
+            ]
+        );
+    }
+
+    #[test]
+    fn default_identity_candidates_deduplicate_matching_config_dirs() {
+        let candidates = default_identity_candidates(
+            Some(Path::new("/home/alice")),
+            Some(Path::new("/home/alice/.config")),
+            Some(Path::new("/home/alice/.config")),
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/home/alice/.config/age/keys.txt"),
+                PathBuf::from("/home/alice/.config/arcanum/key.txt"),
+                PathBuf::from("/home/alice/.ssh/id_ed25519"),
+                PathBuf::from("/home/alice/.ssh/id_rsa"),
+            ]
+        );
+    }
+
+    #[test]
+    fn pq_round_trip_succeeds_under_strict_pqc_policy_without_warnings() {
+        let identity = age::pq::Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let id_file = temp_file::empty();
+        std::fs::write(
+            id_file.path(),
+            format!("{}\n", identity.to_string().expose_secret()),
+        )
+        .unwrap();
+
+        let strict = PqcPolicy {
+            required: PqcRequired::Yes,
+            warnings: PqcWarnings::Verbose,
+        };
+        let resolved = parse_recipients(&[recipient], strict).unwrap();
+        let (ciphertext, enc_warning) =
+            ciphertext_from_plaintext_buffer(b"pq secret payload", &resolved, strict).unwrap();
+        assert!(enc_warning.is_none());
+
+        let sources = IdentitySources {
+            explicit: vec![id_file.path().display().to_string()],
+            defaults: vec![],
+        };
+        let (plaintext, dec_warning) =
+            decrypt_ciphertext_buffer(&ciphertext, &sources, strict).unwrap();
+        assert!(dec_warning.is_none());
+        assert_eq!(plaintext, b"pq secret payload");
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn legacy_keys_respect_pqc_required_and_warnings() {
+        let legacy_id = age::x25519::Identity::generate();
+        let legacy_recipient = legacy_id.to_public().to_string();
+        let id_file = temp_file::empty();
+        std::fs::write(
+            id_file.path(),
+            format!("{}\n", legacy_id.to_string().expose_secret()),
+        )
+        .unwrap();
+        let sources = IdentitySources {
+            explicit: vec![id_file.path().display().to_string()],
+            defaults: vec![],
+        };
+
+        // ALLOW_ONLY_DECRYPT blocks encrypting to legacy recipients.
+        let allow_only_decrypt = PqcPolicy {
+            required: PqcRequired::AllowOnlyDecrypt,
+            warnings: PqcWarnings::Default,
+        };
+        assert!(
+            parse_recipients(std::slice::from_ref(&legacy_recipient), allow_only_decrypt).is_err()
+        );
+
+        // Default policy allows encrypting with a warning.
+        let default_policy = PqcPolicy {
+            required: PqcRequired::AllowInsecure,
+            warnings: PqcWarnings::Verbose,
+        };
+        let resolved =
+            parse_recipients(std::slice::from_ref(&legacy_recipient), default_policy).unwrap();
+        let (ciphertext, enc_warning) =
+            ciphertext_from_plaintext_buffer(b"legacy secret", &resolved, default_policy).unwrap();
+        let enc_warning = enc_warning.expect("expected PQC warning on legacy encrypt");
+        assert!(enc_warning.contains(PQ_WARNING_URL));
+        assert!(enc_warning.contains("X25519"));
+
+        // ALLOW_ONLY_DECRYPT still allows decrypting legacy files with a warning.
+        let (plaintext, dec_warning) =
+            decrypt_ciphertext_buffer(&ciphertext, &sources, allow_only_decrypt).unwrap();
+        assert_eq!(plaintext, b"legacy secret");
+        assert!(
+            dec_warning
+                .expect("expected PQC warning")
+                .contains(PQ_WARNING_URL)
+        );
+
+        // SILENCE_I_KNOW_ITS_NOT_SAFE suppresses warnings.
+        let silent = PqcPolicy {
+            required: PqcRequired::AllowInsecure,
+            warnings: PqcWarnings::Silence,
+        };
+        let (_, silent_warning) = decrypt_ciphertext_buffer(&ciphertext, &sources, silent).unwrap();
+        assert!(silent_warning.is_none());
+
+        // YES blocks decrypting legacy files.
+        let strict = PqcPolicy {
+            required: PqcRequired::Yes,
+            warnings: PqcWarnings::Default,
+        };
+        let err = decrypt_ciphertext_buffer(&ciphertext, &sources, strict).unwrap_err();
+        assert!(err.contains("X25519"));
+        assert!(err.contains("AGE_PQC_REQUIRED=YES"));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn mixed_pq_and_legacy_recipients_are_rejected() {
+        let pq_recipient = age::pq::Identity::generate().to_public().to_string();
+        let legacy_recipient = age::x25519::Identity::generate().to_public().to_string();
+        let policy = PqcPolicy {
+            required: PqcRequired::AllowInsecure,
+            warnings: PqcWarnings::Default,
+        };
+
+        let err = parse_recipients(&[pq_recipient, legacy_recipient], policy)
+            .err()
+            .expect("mixed recipients should be rejected");
+        assert!(err.contains("Cannot mix post-quantum and legacy"));
+        assert!(err.contains(PQ_WARNING_URL));
+    }
+
+    #[test]
+    fn keygen_writes_pq_identity_and_derives_public_key() {
+        let dir = {
+            let placeholder = temp_file::empty();
+            let path = placeholder.path().to_path_buf();
+            drop(placeholder);
+            std::fs::create_dir(&path).unwrap();
+            path
+        };
+        let key_path = dir.join("nested/key.txt");
+        let pub_path = dir.join("key.pub");
+
+        run_keygen(Some(&key_path), None, false).unwrap();
+        assert!(key_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{:o}", mode);
+        }
+
+        // Refuses to overwrite without --force.
+        assert!(run_keygen(Some(&key_path), None, false).is_err());
+
+        let contents = std::fs::read_to_string(&key_path).unwrap();
+        assert!(contents.contains("# created: "));
+        assert!(contents.contains("# public key: age1pq1"));
+        assert!(contents.contains("AGE-SECRET-KEY-PQ-1"));
+
+        // Derive public key with -y / --public-key.
+        run_keygen(Some(&pub_path), Some(&key_path), false).unwrap();
+        let pub_key = std::fs::read_to_string(&pub_path).unwrap();
+        let pub_key = pub_key.trim();
+        assert!(pub_key.starts_with("age1pq1"));
+        assert!(contents.contains(&format!("# public key: {}", pub_key)));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cache_file_hash_is_eight_lowercase_hex_chars() {
+        let hash = cache_file_hash(Path::new("/project/example"));
+        assert_eq!(hash.len(), 8);
+        assert!(
+            hash.chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        );
+    }
+
+    #[test]
+    fn format_utc_timestamp_formats_unix_epoch() {
+        assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
     }
 }

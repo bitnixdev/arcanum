@@ -41,6 +41,8 @@ in {
   options = {};
 
   config = {
+    arcanum.identity = mkDefault "~/.config/age/keys.txt";
+
     devShell = let
       filesWithDest = filterAttrs (n: secret: secret.dest != null) cfg.files;
     in {

@@ -110,12 +110,12 @@ in {
         description = "Host public key";
       };
       identity = mkOption {
-        default = "/etc/ssh/ssh_host_ed25519_key";
+        default = "/etc/arcanum/key.txt";
         type = oneOf [
           str
           path
         ];
-        description = "Identity file to use for decryption.";
+        description = "Identity file to use for decryption (post-quantum age identity recommended).";
       };
     };
   };
