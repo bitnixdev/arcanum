@@ -476,9 +476,11 @@ enum Vcs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArcanumFile {
-    dest: PathBuf,
+    #[serde(default)]
+    dest: Option<PathBuf>,
     source: PathBuf,
-    directory_permissions: String,
+    #[serde(default)]
+    directory_permissions: Option<String>,
     make_directory: bool,
     group: String,
     owner: String,
@@ -3538,5 +3540,71 @@ mod tests {
     #[test]
     fn format_utc_timestamp_formats_unix_epoch() {
         assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn cache_file_deserializes_null_and_missing_optional_fields() {
+        let json = r#"{
+            "nixos": {
+                "host1": {
+                    "adminRecipients": ["age1pq1admin"],
+                    "files": {
+                        "secret-null": {
+                            "dest": null,
+                            "source": "secrets/null.age",
+                            "directoryPermissions": null,
+                            "makeDirectory": false,
+                            "group": "root",
+                            "owner": "root",
+                            "permissions": "0400",
+                            "recipients": ["age1pq1host"]
+                        },
+                        "secret-omitted": {
+                            "source": "secrets/omitted.age",
+                            "makeDirectory": true,
+                            "group": "root",
+                            "owner": "root",
+                            "permissions": "0400",
+                            "recipients": []
+                        },
+                        "secret-set": {
+                            "dest": "/run/keys/token",
+                            "source": "secrets/set.age",
+                            "directoryPermissions": "0750",
+                            "makeDirectory": true,
+                            "group": "svc",
+                            "owner": "svc",
+                            "permissions": "0400",
+                            "recipients": ["age1pq1host"]
+                        }
+                    }
+                }
+            },
+            "darwin": {},
+            "devShells": {},
+            "homeManager": {},
+            "flake": {
+                "adminRecipients": [],
+                "files": {}
+            }
+        }"#;
+
+        let cache: CacheFile = serde_json::from_str(json).expect("CacheFile should deserialize");
+        let files = &cache.nixos.as_ref().unwrap()["host1"].files;
+
+        assert_eq!(files["secret-null"].dest, None);
+        assert_eq!(files["secret-null"].directory_permissions, None);
+
+        assert_eq!(files["secret-omitted"].dest, None);
+        assert_eq!(files["secret-omitted"].directory_permissions, None);
+
+        assert_eq!(
+            files["secret-set"].dest.as_deref(),
+            Some(Path::new("/run/keys/token"))
+        );
+        assert_eq!(
+            files["secret-set"].directory_permissions.as_deref(),
+            Some("0750")
+        );
     }
 }
