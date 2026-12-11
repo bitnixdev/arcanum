@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "arcanum"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "age",
  "age-core",
