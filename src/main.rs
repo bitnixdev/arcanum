@@ -1106,74 +1106,17 @@ fn main() {
             let ciphertext_path = absolute_path(&project_root, ciphertext);
             let original_plaintext_data =
                 plaintext_from_ciphertext_source(&ciphertext_path, &identities, policy);
-            let t = match PlaintextTempFile::new(&ciphertext_path, None) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("{}", e);
-                    std::process::exit(1);
-                }
-            };
-            std::fs::write(t.path(), &original_plaintext_data).unwrap();
-            eprintln!(
-                "Opening plaintext in editor: {}",
-                get_editor().unwrap().display()
-            );
-            edit_file(t.path()).unwrap();
-            let plaintext_data = std::fs::read(t.path()).unwrap();
-            if plaintext_data.is_empty() {
-                eprintln!(
-                    "edited plaintext is empty, not writing to {:?}",
-                    ciphertext_path
-                );
-                return;
-            }
-            if plaintext_data == original_plaintext_data {
-                eprintln!(
-                    "Plaintext is unchanged, not writing to {:?}",
-                    ciphertext_path
-                );
-                eprintln!(
-                    "If you want to re-encrypt the files to new recipents, use the 'rekey' command."
-                );
-                return;
-            }
-            let ciphertext_data =
-                match ciphertext_from_plaintext_buffer(&plaintext_data, &recipients, policy) {
-                    Ok((ciphertext_data, warning)) => {
-                        if let Some(warning) = warning {
-                            eprintln!("{}", warning);
-                        }
-                        ciphertext_data
-                    }
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        std::process::exit(1);
-                    }
-                };
-            let ciphertext_temp = temp_file::with_contents(&ciphertext_data);
-
-            // Verify we can decrypt the new ciphertext (suppress duplicate PQC warning)
-            let verify_policy = PqcPolicy {
-                required: policy.required,
-                warnings: PqcWarnings::Silence,
-            };
-            plaintext_from_ciphertext_source(ciphertext_temp.path(), &identities, verify_policy);
-
-            if let Some(parent) = ciphertext_path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(&ciphertext_path, ciphertext_data).unwrap();
-            eprintln!("Wrote ciphertext to {:?}", ciphertext_path);
-            match update_edited_plaintext(&project_root, &ciphertext_path, &plaintext_data) {
-                Ok(destinations) => {
-                    for destination in destinations {
-                        eprintln!("Updated decrypted file at {:?}", destination);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("{}", e);
-                    std::process::exit(1);
-                }
+            if let Err(e) = edit_plaintext(
+                &project_root,
+                &ciphertext_path,
+                &original_plaintext_data,
+                &recipients,
+                &identities,
+                policy,
+                open_editor,
+            ) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
             }
         }
         Commands::Merge { ciphertext } => {
@@ -1407,262 +1350,35 @@ fn main() {
                 }
             };
 
-            // Create temporary files for the conflicting versions
-            let ours_temp = temp_file::empty();
-            let theirs_temp = temp_file::empty();
-
-            if let Err(e) = std::fs::write(ours_temp.path(), &ours_ciphertext) {
-                eprintln!("Failed to write ours temp file: {}", e);
-                return;
-            }
-
-            if let Err(e) = std::fs::write(theirs_temp.path(), &theirs_ciphertext) {
-                eprintln!("Failed to write theirs temp file: {}", e);
-                return;
-            }
-
-            eprintln!("Decrypting both versions...");
-            eprintln!("Ours version size: {} bytes", ours_ciphertext.len());
-            eprintln!("Theirs version size: {} bytes", theirs_ciphertext.len());
-
-            // Decrypt both versions
-            let ours_plaintext =
-                plaintext_from_ciphertext_source(ours_temp.path(), &identities, policy);
-            let theirs_plaintext =
-                plaintext_from_ciphertext_source(theirs_temp.path(), &identities, policy);
-
+            let ours_plaintext = decrypt_or_exit(&ours_ciphertext, &identities, policy);
+            let theirs_plaintext = decrypt_or_exit(&theirs_ciphertext, &identities, policy);
             if ours_plaintext.is_empty() || theirs_plaintext.is_empty() {
                 eprintln!("Failed to decrypt one or both conflicting versions");
                 return;
             }
 
-            // Create temporary files for the decrypted versions
-            let plain_temp = |label: &str| match PlaintextTempFile::new(ciphertext, Some(label)) {
-                Ok(temp) => Some(temp),
-                Err(e) => {
-                    eprintln!("{}", e);
-                    None
-                }
-            };
-            let (Some(ours_plain_temp), Some(theirs_plain_temp), Some(merged_temp)) = (
-                plain_temp("ours"),
-                plain_temp("theirs"),
-                plain_temp("merged"),
-            ) else {
-                return;
-            };
-
-            std::fs::write(ours_plain_temp.path(), &ours_plaintext).unwrap();
-            std::fs::write(theirs_plain_temp.path(), &theirs_plaintext).unwrap();
-
-            eprintln!("Attempting automatic merge of plaintext versions...");
-
-            // Try to merge using git merge-file
-            let merge_result = Command::new("git")
-                .args([
-                    "merge-file",
-                    "-p",
-                    ours_plain_temp.path().to_str().unwrap(),
-                    ours_plain_temp.path().to_str().unwrap(), // base - using ours as base
-                    theirs_plain_temp.path().to_str().unwrap(),
-                ])
-                .output();
-
-            match merge_result {
-                Ok(output) if output.status.success() => {
-                    // Successful automatic merge
-                    eprintln!("Automatic merge successful!");
-                    std::fs::write(merged_temp.path(), &output.stdout).unwrap();
-                }
-                _ => {
-                    // Merge failed, need manual resolution
-                    eprintln!("Automatic merge failed. Opening editor for manual resolution...");
-                    eprintln!("Ours version: {:?}", ours_plain_temp.path());
-                    eprintln!("Theirs version: {:?}", theirs_plain_temp.path());
-
-                    // Create a file with conflict markers for manual editing
-                    let mut conflict_content = String::new();
-                    let ours_label = if in_merge {
-                        "HEAD (ours)"
-                    } else {
-                        "Current (ours)"
-                    };
-                    let theirs_label = if in_merge {
-                        "MERGE_HEAD (theirs)"
-                    } else {
-                        "Incoming (theirs)"
-                    };
-
-                    conflict_content.push_str(&format!("<<<<<<< {}\n", ours_label));
-                    conflict_content.push_str(&String::from_utf8_lossy(&ours_plaintext));
-                    if !ours_plaintext.ends_with(b"\n") {
-                        conflict_content.push('\n');
-                    }
-                    conflict_content.push_str("=======\n");
-                    conflict_content.push_str(&String::from_utf8_lossy(&theirs_plaintext));
-                    if !theirs_plaintext.ends_with(b"\n") {
-                        conflict_content.push('\n');
-                    }
-                    conflict_content.push_str(&format!(">>>>>>> {}\n", theirs_label));
-
-                    std::fs::write(merged_temp.path(), conflict_content).unwrap();
-
-                    eprintln!(
-                        "Opening merged file in editor: {}",
-                        get_editor().unwrap().display()
-                    );
-                    edit_file(merged_temp.path()).unwrap();
-                }
+            if let Err(e) = merge_plaintexts(
+                ciphertext,
+                &ours_plaintext,
+                &theirs_plaintext,
+                &recipients,
+                policy,
+                in_merge,
+                |ours, theirs, _| {
+                    Command::new("git")
+                        .args([
+                            "merge-file",
+                            "-p",
+                            ours.to_str().unwrap(),
+                            ours.to_str().unwrap(), // base - using ours as base
+                            theirs.to_str().unwrap(),
+                        ])
+                        .output()
+                },
+            ) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
             }
-
-            let merged_plaintext = std::fs::read(merged_temp.path()).unwrap();
-
-            if merged_plaintext.is_empty() {
-                eprintln!("Merged plaintext is empty, not writing to {:?}", ciphertext);
-                return;
-            }
-
-            // Check if there are still conflict markers
-            let merged_content = String::from_utf8_lossy(&merged_plaintext);
-            if merged_content.contains("<<<<<<< ") || merged_content.contains(">>>>>>> ") {
-                eprintln!("Warning: Conflict markers still present in merged content");
-                eprintln!("Please resolve all conflicts before proceeding");
-                return;
-            }
-
-            // Show diff information
-            eprintln!("\n=== MERGE SUMMARY ===");
-
-            // Show diff between ours and theirs
-            eprintln!("Differences between conflicting versions:");
-            let diff_result = Command::new("diff")
-                .args([
-                    "-u",
-                    ours_plain_temp.path().to_str().unwrap(),
-                    theirs_plain_temp.path().to_str().unwrap(),
-                ])
-                .output();
-
-            match diff_result {
-                Ok(output) => {
-                    let diff_output = String::from_utf8_lossy(&output.stdout);
-                    if !diff_output.trim().is_empty() {
-                        // Replace temp file paths with meaningful labels in diff output
-                        let diff_labeled = diff_output
-                            .replace(
-                                ours_plain_temp.path().to_str().unwrap(),
-                                &format!("{} (ours)", conflict_type),
-                            )
-                            .replace(
-                                theirs_plain_temp.path().to_str().unwrap(),
-                                &format!("{} (theirs)", conflict_type),
-                            );
-                        eprintln!("{}", diff_labeled);
-                    } else {
-                        eprintln!("No differences found between versions");
-                    }
-                }
-                Err(_) => {
-                    // Fallback: show simple line counts
-                    let ours_lines = String::from_utf8_lossy(&ours_plaintext).lines().count();
-                    let theirs_lines = String::from_utf8_lossy(&theirs_plaintext).lines().count();
-                    let merged_lines = merged_content.lines().count();
-                    eprintln!("Ours version: {} lines", ours_lines);
-                    eprintln!("Theirs version: {} lines", theirs_lines);
-                    eprintln!("Merged result: {} lines", merged_lines);
-                }
-            }
-
-            // Show a summary of the final merged content
-            let merged_lines = merged_content.lines().count();
-            let merged_chars = merged_content.len();
-            eprintln!(
-                "\nFinal merged result: {} lines, {} characters",
-                merged_lines, merged_chars
-            );
-
-            // Show first few lines of merged content as preview
-            let preview_lines: Vec<&str> = merged_content.lines().take(5).collect();
-            if !preview_lines.is_empty() {
-                eprintln!(
-                    "Preview of merged content (first {} lines):",
-                    preview_lines.len()
-                );
-                for (i, line) in preview_lines.iter().enumerate() {
-                    eprintln!("  {}: {}", i + 1, line);
-                }
-                if merged_lines > 5 {
-                    eprintln!("  ... ({} more lines)", merged_lines - 5);
-                }
-            }
-            // Show how the final result compares to each original version
-            eprintln!("Changes from ours version to final result:");
-            let ours_to_final_diff = Command::new("diff")
-                .args([
-                    "-u",
-                    ours_plain_temp.path().to_str().unwrap(),
-                    merged_temp.path().to_str().unwrap(),
-                ])
-                .output();
-
-            match ours_to_final_diff {
-                Ok(output) if !output.stdout.is_empty() => {
-                    let diff_output = String::from_utf8_lossy(&output.stdout);
-                    let diff_labeled = diff_output
-                        .replace(
-                            ours_plain_temp.path().to_str().unwrap(),
-                            &format!("{} (ours)", conflict_type),
-                        )
-                        .replace(merged_temp.path().to_str().unwrap(), "final result");
-                    eprintln!("{}", diff_labeled);
-                }
-                _ => eprintln!("No changes from ours version"),
-            }
-
-            eprintln!("Changes from theirs version to final result:");
-            let theirs_to_final_diff = Command::new("diff")
-                .args([
-                    "-u",
-                    theirs_plain_temp.path().to_str().unwrap(),
-                    merged_temp.path().to_str().unwrap(),
-                ])
-                .output();
-
-            match theirs_to_final_diff {
-                Ok(output) if !output.stdout.is_empty() => {
-                    let diff_output = String::from_utf8_lossy(&output.stdout);
-                    let diff_labeled = diff_output
-                        .replace(
-                            theirs_plain_temp.path().to_str().unwrap(),
-                            &format!("{} (theirs)", conflict_type),
-                        )
-                        .replace(merged_temp.path().to_str().unwrap(), "final result");
-                    eprintln!("{}", diff_labeled);
-                }
-                _ => eprintln!("No changes from theirs version"),
-            }
-
-            eprintln!("====================\n");
-
-            // Encrypt the merged result
-            let merged_ciphertext =
-                match ciphertext_from_plaintext_buffer(&merged_plaintext, &recipients, policy) {
-                    Ok((merged_ciphertext, warning)) => {
-                        if let Some(warning) = warning {
-                            eprintln!("{}", warning);
-                        }
-                        merged_ciphertext
-                    }
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        std::process::exit(1);
-                    }
-                };
-            std::fs::write(ciphertext, merged_ciphertext).unwrap();
-            eprintln!(
-                "Successfully resolved merge conflicts and wrote to {:?}",
-                ciphertext
-            );
         }
         Commands::Diff { vcs, from, files } => {
             let cwd = std::env::current_dir().unwrap();
@@ -2410,7 +2126,11 @@ fn plaintext_from_ciphertext_source(
     }
 
     let encrypted = std::fs::read(source).unwrap();
-    match decrypt_ciphertext_buffer(&encrypted, identities, policy) {
+    decrypt_or_exit(&encrypted, identities, policy)
+}
+
+fn decrypt_or_exit(encrypted: &[u8], identities: &IdentitySources, policy: PqcPolicy) -> Vec<u8> {
+    match decrypt_ciphertext_buffer(encrypted, identities, policy) {
         Ok((decrypted, warning)) => {
             if let Some(warning) = warning {
                 eprintln!("{}", warning);
@@ -2424,6 +2144,322 @@ fn plaintext_from_ciphertext_source(
     }
 }
 
+fn open_editor(path: &Path) -> Result<(), String> {
+    eprintln!(
+        "Opening plaintext in editor: {}",
+        get_editor().map_err(|e| e.to_string())?.display()
+    );
+    edit_file(path).map_err(|e| e.to_string())
+}
+
+fn edit_plaintext(
+    project_root: &Path,
+    ciphertext_path: &Path,
+    original_plaintext_data: &[u8],
+    recipients: &ResolvedRecipients,
+    identities: &IdentitySources,
+    policy: PqcPolicy,
+    editor: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let t = PlaintextTempFile::new(ciphertext_path, None)?;
+    std::fs::write(t.path(), original_plaintext_data).unwrap();
+    editor(t.path())?;
+    let plaintext_data = std::fs::read(t.path()).unwrap();
+    drop(t);
+    if plaintext_data.is_empty() {
+        eprintln!(
+            "edited plaintext is empty, not writing to {:?}",
+            ciphertext_path
+        );
+        return Ok(());
+    }
+    if plaintext_data == original_plaintext_data {
+        eprintln!(
+            "Plaintext is unchanged, not writing to {:?}",
+            ciphertext_path
+        );
+        eprintln!("If you want to re-encrypt the files to new recipents, use the 'rekey' command.");
+        return Ok(());
+    }
+    let ciphertext_data = encrypt_with_warning(&plaintext_data, recipients, policy)?;
+    // The recipient labels already passed policy for these exact bytes.
+    let verify_policy = PqcPolicy {
+        required: PqcRequired::AllowInsecure,
+        warnings: PqcWarnings::Silence,
+    };
+    decrypt_ciphertext_buffer(&ciphertext_data, identities, verify_policy)?;
+
+    if let Some(parent) = ciphertext_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(ciphertext_path, ciphertext_data).unwrap();
+    eprintln!("Wrote ciphertext to {:?}", ciphertext_path);
+    for destination in update_edited_plaintext(project_root, ciphertext_path, &plaintext_data)? {
+        eprintln!("Updated decrypted file at {:?}", destination);
+    }
+    Ok(())
+}
+
+fn merge_plaintexts(
+    ciphertext: &Path,
+    ours_plaintext: &[u8],
+    theirs_plaintext: &[u8],
+    recipients: &ResolvedRecipients,
+    policy: PqcPolicy,
+    in_merge: bool,
+    merge: impl FnOnce(&Path, &Path, &Path) -> std::io::Result<std::process::Output>,
+) -> Result<(), String> {
+    let conflict_type = if in_merge { "merge" } else { "rebase" };
+
+    // Create temporary files for the decrypted versions
+    let plain_temp = |label: &str| match PlaintextTempFile::new(ciphertext, Some(label)) {
+        Ok(temp) => Some(temp),
+        Err(e) => {
+            eprintln!("{}", e);
+            None
+        }
+    };
+    let (Some(ours_plain_temp), Some(theirs_plain_temp), Some(merged_temp)) = (
+        plain_temp("ours"),
+        plain_temp("theirs"),
+        plain_temp("merged"),
+    ) else {
+        return Ok(());
+    };
+
+    std::fs::write(ours_plain_temp.path(), ours_plaintext).unwrap();
+    std::fs::write(theirs_plain_temp.path(), theirs_plaintext).unwrap();
+
+    eprintln!("Attempting automatic merge of plaintext versions...");
+
+    // Try to merge using git merge-file
+    let merge_result = merge(
+        ours_plain_temp.path(),
+        theirs_plain_temp.path(),
+        merged_temp.path(),
+    );
+
+    match merge_result {
+        Ok(output) if output.status.success() => {
+            // Successful automatic merge
+            eprintln!("Automatic merge successful!");
+            std::fs::write(merged_temp.path(), &output.stdout).unwrap();
+        }
+        _ => {
+            // Merge failed, need manual resolution
+            eprintln!("Automatic merge failed. Opening editor for manual resolution...");
+            eprintln!("Ours version: {:?}", ours_plain_temp.path());
+            eprintln!("Theirs version: {:?}", theirs_plain_temp.path());
+
+            // Create a file with conflict markers for manual editing
+            let mut conflict_content = String::new();
+            let ours_label = if in_merge {
+                "HEAD (ours)"
+            } else {
+                "Current (ours)"
+            };
+            let theirs_label = if in_merge {
+                "MERGE_HEAD (theirs)"
+            } else {
+                "Incoming (theirs)"
+            };
+
+            conflict_content.push_str(&format!("<<<<<<< {}\n", ours_label));
+            conflict_content.push_str(&String::from_utf8_lossy(&ours_plaintext));
+            if !ours_plaintext.ends_with(b"\n") {
+                conflict_content.push('\n');
+            }
+            conflict_content.push_str("=======\n");
+            conflict_content.push_str(&String::from_utf8_lossy(&theirs_plaintext));
+            if !theirs_plaintext.ends_with(b"\n") {
+                conflict_content.push('\n');
+            }
+            conflict_content.push_str(&format!(">>>>>>> {}\n", theirs_label));
+
+            std::fs::write(merged_temp.path(), conflict_content).unwrap();
+
+            eprintln!(
+                "Opening merged file in editor: {}",
+                get_editor().unwrap().display()
+            );
+            edit_file(merged_temp.path()).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let merged_plaintext = std::fs::read(merged_temp.path()).unwrap();
+
+    if merged_plaintext.is_empty() {
+        eprintln!("Merged plaintext is empty, not writing to {:?}", ciphertext);
+        return Ok(());
+    }
+
+    // Check if there are still conflict markers
+    let merged_content = String::from_utf8_lossy(&merged_plaintext);
+    if merged_content.contains("<<<<<<< ") || merged_content.contains(">>>>>>> ") {
+        eprintln!("Warning: Conflict markers still present in merged content");
+        eprintln!("Please resolve all conflicts before proceeding");
+        return Ok(());
+    }
+
+    // Show diff information
+    eprintln!("\n=== MERGE SUMMARY ===");
+
+    // Show diff between ours and theirs
+    eprintln!("Differences between conflicting versions:");
+    let diff_result = Command::new("diff")
+        .args([
+            "-u",
+            ours_plain_temp.path().to_str().unwrap(),
+            theirs_plain_temp.path().to_str().unwrap(),
+        ])
+        .output();
+
+    match diff_result {
+        Ok(output) => {
+            let diff_output = String::from_utf8_lossy(&output.stdout);
+            if !diff_output.trim().is_empty() {
+                // Replace temp file paths with meaningful labels in diff output
+                let diff_labeled = diff_output
+                    .replace(
+                        ours_plain_temp.path().to_str().unwrap(),
+                        &format!("{} (ours)", conflict_type),
+                    )
+                    .replace(
+                        theirs_plain_temp.path().to_str().unwrap(),
+                        &format!("{} (theirs)", conflict_type),
+                    );
+                eprintln!("{}", diff_labeled);
+            } else {
+                eprintln!("No differences found between versions");
+            }
+        }
+        Err(_) => {
+            // Fallback: show simple line counts
+            let ours_lines = String::from_utf8_lossy(&ours_plaintext).lines().count();
+            let theirs_lines = String::from_utf8_lossy(&theirs_plaintext).lines().count();
+            let merged_lines = merged_content.lines().count();
+            eprintln!("Ours version: {} lines", ours_lines);
+            eprintln!("Theirs version: {} lines", theirs_lines);
+            eprintln!("Merged result: {} lines", merged_lines);
+        }
+    }
+
+    // Show a summary of the final merged content
+    let merged_lines = merged_content.lines().count();
+    let merged_chars = merged_content.len();
+    eprintln!(
+        "\nFinal merged result: {} lines, {} characters",
+        merged_lines, merged_chars
+    );
+
+    // Show first few lines of merged content as preview
+    let preview_lines: Vec<&str> = merged_content.lines().take(5).collect();
+    if !preview_lines.is_empty() {
+        eprintln!(
+            "Preview of merged content (first {} lines):",
+            preview_lines.len()
+        );
+        for (i, line) in preview_lines.iter().enumerate() {
+            eprintln!("  {}: {}", i + 1, line);
+        }
+        if merged_lines > 5 {
+            eprintln!("  ... ({} more lines)", merged_lines - 5);
+        }
+    }
+    // Show how the final result compares to each original version
+    eprintln!("Changes from ours version to final result:");
+    let ours_to_final_diff = Command::new("diff")
+        .args([
+            "-u",
+            ours_plain_temp.path().to_str().unwrap(),
+            merged_temp.path().to_str().unwrap(),
+        ])
+        .output();
+
+    match ours_to_final_diff {
+        Ok(output) if !output.stdout.is_empty() => {
+            let diff_output = String::from_utf8_lossy(&output.stdout);
+            let diff_labeled = diff_output
+                .replace(
+                    ours_plain_temp.path().to_str().unwrap(),
+                    &format!("{} (ours)", conflict_type),
+                )
+                .replace(merged_temp.path().to_str().unwrap(), "final result");
+            eprintln!("{}", diff_labeled);
+        }
+        _ => eprintln!("No changes from ours version"),
+    }
+
+    eprintln!("Changes from theirs version to final result:");
+    let theirs_to_final_diff = Command::new("diff")
+        .args([
+            "-u",
+            theirs_plain_temp.path().to_str().unwrap(),
+            merged_temp.path().to_str().unwrap(),
+        ])
+        .output();
+
+    match theirs_to_final_diff {
+        Ok(output) if !output.stdout.is_empty() => {
+            let diff_output = String::from_utf8_lossy(&output.stdout);
+            let diff_labeled = diff_output
+                .replace(
+                    theirs_plain_temp.path().to_str().unwrap(),
+                    &format!("{} (theirs)", conflict_type),
+                )
+                .replace(merged_temp.path().to_str().unwrap(), "final result");
+            eprintln!("{}", diff_labeled);
+        }
+        _ => eprintln!("No changes from theirs version"),
+    }
+
+    eprintln!("====================\n");
+
+    // Encrypt the merged result
+    drop((ours_plain_temp, theirs_plain_temp, merged_temp));
+    let merged_ciphertext = encrypt_with_warning(&merged_plaintext, recipients, policy)?;
+    std::fs::write(ciphertext, merged_ciphertext).unwrap();
+    eprintln!(
+        "Successfully resolved merge conflicts and wrote to {:?}",
+        ciphertext
+    );
+    Ok(())
+}
+
+fn encrypt_with_warning(
+    data: &[u8],
+    recipients: &ResolvedRecipients,
+    policy: PqcPolicy,
+) -> Result<Vec<u8>, String> {
+    let (encrypted, warning) = ciphertext_from_plaintext_buffer(data, recipients, policy)?;
+    if let Some(w) = warning {
+        eprintln!("{}", w);
+    }
+    Ok(encrypted)
+}
+struct LabelCapturingRecipient<'a> {
+    inner: &'a dyn Recipient,
+    all_postquantum: &'a std::cell::Cell<bool>,
+}
+impl Recipient for LabelCapturingRecipient<'_> {
+    fn wrap_file_key(
+        &self,
+        key: &age_core::format::FileKey,
+    ) -> Result<
+        (
+            Vec<age_core::format::Stanza>,
+            std::collections::HashSet<String>,
+        ),
+        EncryptError,
+    > {
+        let (stanzas, labels) = self.inner.wrap_file_key(key)?;
+        if !labels.contains("postquantum") {
+            self.all_postquantum.set(false);
+        }
+        Ok((stanzas, labels))
+    }
+}
+
 fn ciphertext_from_plaintext_buffer(
     plaintext: &[u8],
     recipients: &ResolvedRecipients,
@@ -2431,15 +2467,17 @@ fn ciphertext_from_plaintext_buffer(
 ) -> Result<(Vec<u8>, Option<String>), String> {
     policy.check_encrypt_recipients(&recipients.raw)?;
 
-    let recipient_refs: Vec<&dyn Recipient> = recipients
+    let all_postquantum = std::cell::Cell::new(true);
+    let wrapped: Vec<_> = recipients
         .parsed
         .iter()
-        .map(|r| {
-            let boxed_ref: &(dyn Recipient + Send) = r.as_ref();
-            boxed_ref as &dyn Recipient
+        .map(|r| LabelCapturingRecipient {
+            inner: r.as_ref(),
+            all_postquantum: &all_postquantum,
         })
         .collect();
-    let encryptor = age::Encryptor::with_recipients(recipient_refs.iter().copied()).map_err(|e| {
+    let recipient_refs = wrapped.iter().map(|r| r as &dyn Recipient);
+    let encryptor = age::Encryptor::with_recipients(recipient_refs).map_err(|e| {
         match e {
             EncryptError::IncompatibleRecipients { .. } => format!(
                 "Cannot combine incompatible recipient types in the same file (for example, post-quantum and non-post-quantum recipients). See {}",
@@ -2448,6 +2486,7 @@ fn ciphertext_from_plaintext_buffer(
             other => format!("Failed to initialize encryptor: {}", other),
         }
     })?;
+    let warning = policy.check_encrypt_labels(all_postquantum.get(), &recipients.raw)?;
     let mut encrypted = vec![];
     let mut armored_writer =
         age::armor::ArmoredWriter::wrap_output(&mut encrypted, Format::AsciiArmor)
@@ -2465,17 +2504,6 @@ fn ciphertext_from_plaintext_buffer(
         .finish()
         .map_err(|e| format!("Failed to finish armored output: {}", e))?;
 
-    let decryptor = age::Decryptor::new(ArmoredReader::new(&encrypted[..]))
-        .map_err(|e| format!("Failed to inspect encrypted header: {}", e))?;
-    let has_legacy_tag = KNOWN_LEGACY_STANZA_TAGS
-        .iter()
-        .any(|tag| decryptor.has_recipient_stanza_tag(tag) == Some(true));
-    let has_pq_tag = KNOWN_PQ_STANZA_TAGS
-        .iter()
-        .any(|tag| decryptor.has_recipient_stanza_tag(tag) == Some(true));
-    let all_postquantum = !has_legacy_tag && has_pq_tag;
-
-    let warning = policy.check_encrypt_labels(all_postquantum, &recipients.raw)?;
     Ok((encrypted, warning))
 }
 
@@ -2984,6 +3012,279 @@ mod tests {
                 PathBuf::from("/home/alice/.ssh/id_ed25519"),
                 PathBuf::from("/home/alice/.ssh/id_rsa"),
             ]
+        );
+    }
+
+    // Model a plugin's independent stanza tags and label assertions. The optional
+    // identity-backed stanza lets the edit tests exercise real age decryption.
+    #[allow(deprecated)]
+    struct TestRecipient {
+        labels: Vec<&'static str>,
+        tag: &'static str,
+        inner: Option<age::x25519::Recipient>,
+        on_wrap: Box<dyn Fn() + Send>,
+    }
+
+    impl Recipient for TestRecipient {
+        fn wrap_file_key(
+            &self,
+            key: &age_core::format::FileKey,
+        ) -> Result<
+            (
+                Vec<age_core::format::Stanza>,
+                std::collections::HashSet<String>,
+            ),
+            EncryptError,
+        > {
+            (self.on_wrap)();
+            let mut stanzas = match &self.inner {
+                Some(inner) => inner.wrap_file_key(key)?.0,
+                None => Vec::new(),
+            };
+            stanzas.push(age_core::format::Stanza {
+                tag: self.tag.into(),
+                args: vec![],
+                body: vec![1],
+            });
+            Ok((stanzas, self.labels.iter().map(|s| s.to_string()).collect()))
+        }
+    }
+
+    fn mock_recipients(mock: TestRecipient) -> ResolvedRecipients {
+        ResolvedRecipients {
+            raw: vec!["age1testplugin1example".into()],
+            parsed: vec![Box::new(mock)],
+        }
+    }
+
+    #[test]
+    fn plugin_policy_uses_labels_during_the_only_wrap() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for required in [
+            PqcRequired::Yes,
+            PqcRequired::AllowOnlyDecrypt,
+            PqcRequired::AllowInsecure,
+        ] {
+            for (labels, tag, pq) in [
+                (vec!["postquantum"], "custom", true),
+                (vec!["private", "postquantum"], "custom", true),
+                (vec![], "mlkem768x25519", false),
+            ] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let count = calls.clone();
+                let recipients = mock_recipients(TestRecipient {
+                    labels,
+                    tag,
+                    inner: None,
+                    on_wrap: Box::new(move || {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }),
+                });
+                let policy = PqcPolicy {
+                    required,
+                    warnings: PqcWarnings::Verbose,
+                };
+                let result = ciphertext_from_plaintext_buffer(b"sample", &recipients, policy);
+                if pq || required == PqcRequired::AllowInsecure {
+                    assert_eq!(result.unwrap().1.is_none(), pq);
+                } else {
+                    assert!(result.unwrap_err().contains("does not assert"));
+                }
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+            }
+        }
+        for compatible in [true, false] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let mut recipients = mock_recipients(TestRecipient {
+                labels: if compatible {
+                    vec!["postquantum"]
+                } else {
+                    vec![]
+                },
+                tag: "custom",
+                inner: None,
+                on_wrap: Box::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            });
+            recipients
+                .parsed
+                .push(Box::new(age::pq::Identity::generate().to_public()));
+            let result = ciphertext_from_plaintext_buffer(
+                b"sample",
+                &recipients,
+                PqcPolicy {
+                    required: PqcRequired::Yes,
+                    warnings: PqcWarnings::Verbose,
+                },
+            );
+            if compatible {
+                assert!(result.unwrap().1.is_none());
+            } else {
+                assert!(result.unwrap_err().contains("incompatible"));
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn edit_and_merge_unlink_plaintext_before_encryption_failure() {
+        use std::sync::{Arc, Mutex};
+        for merging in [false, true] {
+            let paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+            let observed = paths.clone();
+            let source = temp_file::with_contents(b"original");
+            let recipients = mock_recipients(TestRecipient {
+                labels: vec![],
+                tag: "custom",
+                inner: None,
+                on_wrap: Box::new(move || {
+                    let paths = observed.lock().unwrap();
+                    assert_eq!(paths.len(), if merging { 3 } else { 1 });
+                    assert!(paths.iter().all(|p| !p.exists()));
+                }),
+            });
+            let policy = PqcPolicy {
+                required: PqcRequired::Yes,
+                warnings: PqcWarnings::Default,
+            };
+            let result = if merging {
+                merge_plaintexts(
+                    source.path(),
+                    b"ours",
+                    b"theirs",
+                    &recipients,
+                    policy,
+                    true,
+                    |ours, theirs, merged| {
+                        paths
+                            .lock()
+                            .unwrap()
+                            .extend([ours, theirs, merged].map(Path::to_owned));
+                        Command::new("cat").arg(theirs).output()
+                    },
+                )
+            } else {
+                edit_plaintext(
+                    Path::new("."),
+                    source.path(),
+                    b"original",
+                    &recipients,
+                    &IdentitySources::default(),
+                    policy,
+                    |path| {
+                        paths.lock().unwrap().push(path.to_owned());
+                        std::fs::write(path, b"edited").map_err(|e| e.to_string())
+                    },
+                )
+            };
+            assert!(result.unwrap_err().contains("does not assert"));
+            assert_eq!(std::fs::read(source.path()).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn edit_cleans_up_on_destination_update_failure() {
+        // Isolate ARCANUM_EDIT_FILES from other tests in this process.
+        const CHILD: &str = "ARCANUM_TEST_DESTINATION_UPDATE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::edit_cleans_up_on_destination_update_failure",
+                ])
+                .env(CHILD, "1")
+                .env("ARCANUM_EDIT_FILES", "invalid json")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let id = age::pq::Identity::generate();
+        let id_file = temp_file::with_contents(id.to_string().expose_secret().as_bytes());
+        let ids = IdentitySources {
+            explicit: vec![id_file.path().display().to_string()],
+            defaults: vec![],
+        };
+        let policy = PqcPolicy {
+            required: PqcRequired::Yes,
+            warnings: PqcWarnings::Default,
+        };
+        let recipients = parse_recipients(&[id.to_public().to_string()], policy).unwrap();
+        let source = temp_file::empty();
+        let mut edited_path = None;
+        let result = edit_plaintext(
+            Path::new("."),
+            source.path(),
+            b"",
+            &recipients,
+            &ids,
+            policy,
+            |path| {
+                edited_path = Some(path.to_owned());
+                std::fs::write(path, b"edited").map_err(|e| e.to_string())
+            },
+        );
+        assert!(result.unwrap_err().contains("Invalid ARCANUM_EDIT_FILES"));
+        assert!(!edited_path.unwrap().exists());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn edit_verifies_identity_after_plugin_label_check() {
+        let id = age::x25519::Identity::generate();
+        let id_file = temp_file::with_contents(id.to_string().expose_secret().as_bytes());
+        let recipients = mock_recipients(TestRecipient {
+            labels: vec!["postquantum"],
+            tag: "custom",
+            inner: Some(id.to_public()),
+            on_wrap: Box::new(|| {}),
+        });
+        let policy = PqcPolicy {
+            required: PqcRequired::Yes,
+            warnings: PqcWarnings::Verbose,
+        };
+        let source = temp_file::with_contents(b"original");
+        let edit = |ids: &IdentitySources| {
+            edit_plaintext(
+                Path::new("."),
+                source.path(),
+                b"original",
+                &recipients,
+                ids,
+                policy,
+                |path| std::fs::write(path, b"edited").map_err(|e| e.to_string()),
+            )
+        };
+        assert!(
+            edit(&IdentitySources::default())
+                .unwrap_err()
+                .contains("identity")
+        );
+        assert_eq!(std::fs::read(source.path()).unwrap(), b"original");
+        let ids = IdentitySources {
+            explicit: vec![id_file.path().display().to_string()],
+            defaults: vec![],
+        };
+        edit(&ids).unwrap();
+        let encrypted = std::fs::read(source.path()).unwrap();
+        assert!(decrypt_ciphertext_buffer(&encrypted, &ids, policy).is_err());
+        assert_eq!(
+            decrypt_ciphertext_buffer(
+                &encrypted,
+                &ids,
+                PqcPolicy {
+                    required: PqcRequired::AllowInsecure,
+                    ..policy
+                }
+            )
+            .unwrap()
+            .0,
+            b"edited"
         );
     }
 

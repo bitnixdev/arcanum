@@ -186,6 +186,7 @@ name = "arcanum"
 version = "0.8.0"
 dependencies = [
  "age",
+ "age-core",
  "clap",
  "digest",
  "dirs",
