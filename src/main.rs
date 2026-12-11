@@ -2536,6 +2536,39 @@ fn format_utc_timestamp(now: SystemTime) -> String {
     )
 }
 
+fn create_secret_parent_dir(parent: &Path) -> Result<(), String> {
+    if parent.is_dir() {
+        return Ok(());
+    }
+
+    if let Some(grandparent) = parent.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(grandparent).map_err(|e| {
+            format!(
+                "Failed to create directory {}: {}",
+                grandparent.display(),
+                e
+            )
+        })?;
+    }
+
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+
+    match builder.create(parent) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && parent.is_dir() => Ok(()),
+        Err(e) => Err(format!(
+            "Failed to create directory {}: {}",
+            parent.display(),
+            e
+        )),
+    }
+}
+
 fn write_secret_output(path: &Path, contents: &[u8], force: bool) -> Result<(), String> {
     if path.exists() && !force {
         return Err(format!(
@@ -2545,8 +2578,7 @@ fn write_secret_output(path: &Path, contents: &[u8], force: bool) -> Result<(), 
     }
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
+        create_secret_parent_dir(parent)?;
     }
 
     let mut options = std::fs::OpenOptions::new();
@@ -3421,6 +3453,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&key_path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "{:o}", mode);
+            let dir_mode = std::fs::metadata(key_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(dir_mode & 0o777, 0o700, "{:o}", dir_mode);
         }
 
         // Refuses to overwrite without --force.
@@ -3437,6 +3474,53 @@ mod tests {
         let pub_key = pub_key.trim();
         assert!(pub_key.starts_with("age1pq1"));
         assert!(contents.contains(&format!("# public key: {}", pub_key)));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keygen_sets_0700_only_on_newly_created_leaf_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = {
+            let placeholder = temp_file::empty();
+            let path = placeholder.path().to_path_buf();
+            drop(placeholder);
+            std::fs::create_dir(&path).unwrap();
+            path
+        };
+
+        // Pre-existing parent directory keeps its original permissions.
+        let existing_dir = dir.join("existing");
+        std::fs::create_dir(&existing_dir).unwrap();
+        std::fs::set_permissions(&existing_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let existing_key = existing_dir.join("key.txt");
+        run_keygen(Some(&existing_key), None, false).unwrap();
+        let existing_mode = std::fs::metadata(&existing_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(existing_mode & 0o777, 0o755, "{:o}", existing_mode);
+
+        // Multi-level new path sets 0700 on leaf dir while leaving ancestor at default umask.
+        let nested_key = dir.join("config/age/keys.txt");
+        run_keygen(Some(&nested_key), None, false).unwrap();
+        let leaf_mode = std::fs::metadata(dir.join("config/age"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(leaf_mode & 0o777, 0o700, "{:o}", leaf_mode);
+
+        let probe_dir = dir.join("probe_umask");
+        std::fs::create_dir(&probe_dir).unwrap();
+        let expected_default = std::fs::metadata(&probe_dir).unwrap().permissions().mode() & 0o777;
+        let ancestor_mode = std::fs::metadata(dir.join("config"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(ancestor_mode, expected_default);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

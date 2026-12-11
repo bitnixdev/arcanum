@@ -203,7 +203,10 @@ arcanum --identity ~/.config/age/keys.txt decrypt secrets.age secrets.txt
 ```
 
 For Nix modules, `arcanum.identity` defaults to `/etc/arcanum/key.txt` on NixOS and nix-darwin, and
-`~/.config/age/keys.txt` in Home Manager and nix-chips dev shells.
+`~/.config/age/keys.txt` in Home Manager and nix-chips dev shells. It also accepts a list of
+candidate identity paths (for example, `["/etc/arcanum/key.txt" "/etc/ssh/ssh_host_ed25519_key"]`),
+passing `-i` for each file that exists on disk so hosts and users can transition from SSH keys to
+post-quantum age identities without downtime.
 
 ### Post-Quantum Migration
 

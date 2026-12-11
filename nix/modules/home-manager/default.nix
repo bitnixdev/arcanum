@@ -5,31 +5,47 @@
   ...
 }:
 with lib; let
+  sharedLib = import ../shared/lib.nix {inherit lib;};
   cfg = config.arcanum;
 
   decryptSecret = pkgs.writeShellScript "decrypt" ''
-    set -o errexit -o nounset -o pipefail
-    if [ ! -f ${cfg.identity} ]; then
-      echo "Missing identity file: ${cfg.identity}" >&2
+    set -euo pipefail
+
+    src="$1"
+    dest="$2"
+
+    if [ ! -f "$src" ]; then
+      echo "Encrypted Secret Not Found: $src" >&2
       exit 0
     fi
 
-    if [ ! -f "$1" ]; then
-      echo "Encrypted Secret Not Found: $1" >&2
+    ${sharedLib.mkIdentityArgsSnippet {
+      inherit (cfg) identity;
+      missingExitCode = 0;
+    }}
+
+    if [ -d "$dest" ]; then
+      echo "Destination path is a directory: $dest" >&2
+      exit 1
+    fi
+
+    decrypted_dir=$(dirname "$dest")
+    if [ ! -d "$decrypted_dir" ]; then
+      mkdir -p "$decrypted_dir"
+    fi
+
+    umask 077
+    tmp=$(${pkgs.coreutils}/bin/mktemp "''${decrypted_dir%/}/.arcanum-XXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+
+    if ! ${pkgs.rage}/bin/rage -d "''${arcanum_identity_args[@]}" -o "$tmp" "$src"; then
+      echo "Failed to decrypt $src, skipping" >&2
       exit 0
     fi
 
-    DECRYPTED_DIR=$(dirname "$2")
-    if [[ ! -d "$DECRYPTED_DIR" ]]; then
-      mkdir -p "$DECRYPTED_DIR"
-    fi
-
-    if ! ${pkgs.rage}/bin/rage -d -i ${cfg.identity} -o "$2" "$1"; then
-      echo "Failed to decrypt $1, skipping" >&2
-      rm -f "$2"
-      exit 0
-    fi
-    chmod 600 "$2"
+    chmod 600 "$tmp"
+    mv -f -- "$tmp" "$dest"
+    trap - EXIT
   '';
 
   filesWithDest = filterAttrs (n: secret: secret.dest != null) cfg.files;
@@ -45,7 +61,12 @@ in {
       arcanum = lib.hm.dag.entryAfter ["writeBoundary"] (
         concatStringsSep "\n" (
           mapAttrsToList (
-            name: secret: "${decryptSecret} ${cfg.relativeRoot}/${escapeShellArg secret.source} ${escapeShellArg secret.dest}"
+            name: secret:
+              escapeShellArgs [
+                decryptSecret
+                "${cfg.relativeRoot}/${secret.source}"
+                secret.dest
+              ]
           )
           filesWithDest
         )

@@ -53,9 +53,9 @@ with types; let
       };
 
       directoryPermissions = mkOption {
-        default = "0555";
+        default = null;
         type = nullOr str;
-        description = "Permissions expressed as octal.";
+        description = "Octal permissions to apply to the secret's parent directory. When null, existing directories are left untouched and directories newly created by makeDirectory receive 0555.";
       };
 
       before = mkOption {
@@ -114,8 +114,12 @@ in {
         type = oneOf [
           str
           path
+          (listOf (oneOf [
+            str
+            path
+          ]))
         ];
-        description = "Identity file to use for decryption (post-quantum age identity recommended).";
+        description = "Identity file or list of candidate identity files to use for decryption (post-quantum age identity recommended). Each existing file on disk is passed to rage via -i.";
       };
     };
   };

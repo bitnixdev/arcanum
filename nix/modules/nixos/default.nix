@@ -8,13 +8,11 @@
   inherit
     (lib)
     mkMerge
-    mkOption
     optional
-    escapeShellArg
-    optionalString
     mapAttrs'
     ;
 
+  sharedLib = import ../shared/lib.nix {inherit lib;};
   cfg = config.arcanum;
 
   mkService = name: {
@@ -36,24 +34,19 @@
 
     serviceConfig.Type = "oneshot";
 
-    script = ''
-      TARGET_DIR=$(dirname ${escapeShellArg dest})
-      ${optionalString makeDirectory ''
-        mkdir -p "$TARGET_DIR"
-      ''}
-
-      ${optionalString (directoryPermissions == null) ''
-        chown '${owner}':'${group}' "$TARGET_DIR"
-        chmod '0555' "$TARGET_DIR"
-      ''}
-
-      rm -rf ${escapeShellArg dest}
-
-      ${pkgs.rage}/bin/rage -d -i ${escapeShellArg cfg.identity} -o ${escapeShellArg dest} ${escapeShellArg storeSource}
-
-      chown '${owner}':'${group}' ${escapeShellArg dest}
-      chmod '${permissions}' ${escapeShellArg dest}
-    '';
+    script = sharedLib.mkSystemDecryptScript {
+      inherit
+        pkgs
+        storeSource
+        dest
+        owner
+        group
+        permissions
+        makeDirectory
+        directoryPermissions
+        ;
+      inherit (cfg) identity;
+    };
   };
   #  arcanumOptions = ((import ../shared/arcanum.nix) {inherit lib pkgs config;}).options.arcanum;
 in {

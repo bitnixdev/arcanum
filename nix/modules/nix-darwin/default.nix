@@ -7,13 +7,12 @@
 }: let
   inherit
     (lib)
-    escapeShellArg
     mkMerge
     optional
-    optionalString
     mapAttrs'
     ;
 
+  sharedLib = import ../shared/lib.nix {inherit lib;};
   cfg = config.arcanum;
 
   mkDaemon = name: {
@@ -27,25 +26,21 @@
     ...
   }: let
     storeSource = "${cfg.relativeRoot}/${source}";
-    script = pkgs.writeScript "${name}-key-decrypt" ''
-      #!/bin/sh
-      TARGET_DIR=$(dirname ${escapeShellArg dest})
-      ${optionalString makeDirectory ''
-        mkdir -p "$TARGET_DIR"
-      ''}
-
-      ${optionalString (directoryPermissions == null) ''
-        chown '${owner}':'${group}' "$TARGET_DIR"
-        chmod '0555' "$TARGET_DIR"
-      ''}
-
-      rm -rf ${escapeShellArg dest}
-
-      ${pkgs.rage}/bin/rage -d -i ${escapeShellArg cfg.identity} -o ${escapeShellArg dest} ${escapeShellArg storeSource}
-
-      chown '${owner}':'${group}' ${escapeShellArg dest}
-      chmod '${permissions}' ${escapeShellArg dest}
-    '';
+    script = pkgs.writeShellScript "${name}-key-decrypt" (
+      sharedLib.mkSystemDecryptScript {
+        inherit
+          pkgs
+          storeSource
+          dest
+          owner
+          group
+          permissions
+          makeDirectory
+          directoryPermissions
+          ;
+        inherit (cfg) identity;
+      }
+    );
   in {
     serviceConfig = {
       RunAtLoad = true;

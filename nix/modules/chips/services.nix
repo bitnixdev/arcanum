@@ -5,10 +5,11 @@
   ...
 }:
 with lib; let
+  sharedLib = import ../shared/lib.nix {inherit lib;};
   cfg = config.arcanum;
 
   decryptSecret = pkgs.writeShellScript "decrypt" ''
-    set -o errexit -o nounset -o pipefail
+    set -euo pipefail
 
     src="$1"
     dest="$2"
@@ -18,20 +19,32 @@ with lib; let
       exit 0
     fi
 
+    ${sharedLib.mkIdentityArgsSnippet {
+      inherit (cfg) identity;
+      missingExitCode = 1;
+    }}
+
+    if [ -d "$dest" ]; then
+      echo "Destination path is a directory: $dest" >&2
+      exit 1
+    fi
+
     decrypted_dir=$(dirname "$dest")
     if [ ! -d "$decrypted_dir" ]; then
       mkdir -p "$decrypted_dir"
     fi
 
-    tmp="$dest.tmp.$$"
-    trap 'rm -f "$tmp"' EXIT
-    ${pkgs.rage}/bin/rage -d -i ${cfg.identity} -o "$tmp" "$src"
+    umask 077
+    tmp=$(${pkgs.coreutils}/bin/mktemp "''${decrypted_dir%/}/.arcanum-XXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+
+    ${pkgs.rage}/bin/rage -d "''${arcanum_identity_args[@]}" -o "$tmp" "$src"
     chmod 600 "$tmp"
 
     if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
-      rm -f "$tmp"
+      rm -f -- "$tmp"
     else
-      mv -f "$tmp" "$dest"
+      mv -f -- "$tmp" "$dest"
     fi
     trap - EXIT
   '';
