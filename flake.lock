@@ -1,7 +1,29 @@
 {
   "nodes": {
+    "blaze": {
+      "inputs": {
+        "nixpkgs": [
+          "chips",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797500168,
+        "narHash": "sha256-OGckPmIFDlpACU+4RLuWHSzPdyrZc3pD19rE5c+lppA=",
+        "owner": "indexable-inc",
+        "repo": "blaze",
+        "rev": "9b1058ebcd2c679c3f1378b0accdc9a41c84cbdc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "indexable-inc",
+        "repo": "blaze",
+        "type": "github"
+      }
+    },
     "chips": {
       "inputs": {
+        "blaze": "blaze",
         "nixpkgs": [
           "nixpkgs"
         ],
@@ -11,11 +33,11 @@
         "task-src": "task-src"
       },
       "locked": {
-        "lastModified": 1796927073,
-        "narHash": "sha256-PkgAJM7DrRiRoW3D44W+qu00O+ucpM+neGBrZJp+m04=",
+        "lastModified": 1797500310,
+        "narHash": "sha256-6gCpoxssyBJUlvHyJ5dxAksts92srfRP80yHqTRrFAU=",
         "owner": "jasonrm",
         "repo": "nix-chips",
-        "rev": "c7addaac97c1e9e616237cbaad740edd27a8057a",
+        "rev": "02bfcaff3b87cdaa6089728ef33e72f24086a528",
         "type": "github"
       },
       "original": {
@@ -60,11 +82,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1796541329,
-        "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+        "lastModified": 1797333387,
+        "narHash": "sha256-9v7b6pvlx1WyNgmmyRbquy/NZUev21epOQBK3x6jFUM=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "f13cc2263db2091fb4650f8029eb334455cbde33",
+        "rev": "0e38b80e89954d74990f056730ca713b6d95cdd6",
         "type": "github"
       },
       "original": {
