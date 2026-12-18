@@ -61,8 +61,9 @@ in {
     in {
       # nix-chips runs setup hooks once per cache generation, so every
       # `direnv reload` re-decrypts; an unchanged destination is left untouched.
-      shellHooks = mkOrder 750 (
-        concatStringsSep "\n" (
+      hooks.arcanum-decrypt = mkIf (filesWithDest != {}) {
+        phase = "secrets";
+        script = concatStringsSep "\n" (
           mapAttrsToList (
             name: secret:
               escapeShellArgs [
@@ -72,8 +73,8 @@ in {
               ]
           )
           filesWithDest
-        )
-      );
+        );
+      };
     };
   };
 }

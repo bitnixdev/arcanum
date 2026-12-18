@@ -16,10 +16,11 @@ with lib; let
 in {
   config = mkIf cfg.enable {
     devShell.contents = [pkgs.arcanum];
-    devShell.environment = optional (editFiles != []) "ARCANUM_EDIT_FILES=${escapeShellArg (builtins.toJSON editFiles)}";
+    devShell.env.ARCANUM_EDIT_FILES = mkIf (editFiles != []) (builtins.toJSON editFiles);
 
-    devShell.activationHooks = mkOrder 751 (
-      optionalString (secretEnvFiles != {}) ''
+    devShell.hooks.arcanum-activate = mkIf (secretEnvFiles != {}) {
+      phase = "activate";
+      script = ''
         # Source env files in a child shell so a malformed file (or one that
         # calls exit, changes shell options, etc.) cannot abort the dev shell.
         # Successful files emit their resulting exported environment as
@@ -72,7 +73,7 @@ in {
           secretEnvFiles
         )}
         unset -f __chips_source_env_file
-      ''
-    );
+      '';
+    };
   };
 }
