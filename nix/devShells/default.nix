@@ -6,7 +6,7 @@
   config = {
     arcanum = {
       identity = "~/.ssh/id_ed25519";
-      relativeRoot = toString ../../.;
+      relativeRoot = ../../.;
     };
 
     arcanum.files.project-env = {
