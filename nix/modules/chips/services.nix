@@ -38,7 +38,8 @@ with lib; let
     tmp=$(${pkgs.coreutils}/bin/mktemp "''${decrypted_dir%/}/.arcanum-XXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
 
-    ${pkgs.rage}/bin/rage -d "''${arcanum_identity_args[@]}" -o "$tmp" "$src"
+    AGE_PQC_WARNINGS="''${AGE_PQC_WARNINGS:-SILENCE_I_KNOW_ITS_NOT_SAFE}" \
+      ${pkgs.rage}/bin/rage -d "''${arcanum_identity_args[@]}" -o "$tmp" "$src"
     chmod 600 "$tmp"
 
     if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
@@ -63,17 +64,13 @@ in {
       # `direnv reload` re-decrypts; an unchanged destination is left untouched.
       hooks.arcanum-decrypt = mkIf (filesWithDest != {}) {
         phase = "secrets";
-        script = concatStringsSep "\n" (
-          mapAttrsToList (
-            name: secret:
-              escapeShellArgs [
-                decryptSecret
-                "${cfg.relativeRoot}/${secret.source}"
-                secret.dest
-              ]
-          )
-          filesWithDest
-        );
+        script = let
+          secrets = attrValues filesWithDest;
+          source = secret: "${cfg.relativeRoot}/${secret.source}";
+          warn = escapeShellArgs (["${pkgs.arcanum}/bin/arcanum" "warn-legacy" "--"] ++ map source secrets);
+          decrypt = secret: escapeShellArgs [decryptSecret (source secret) secret.dest];
+        in
+          concatStringsSep "\n" ([warn] ++ map decrypt secrets);
       };
     };
   };

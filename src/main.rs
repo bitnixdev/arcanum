@@ -396,6 +396,10 @@ enum Commands {
         ciphertext: PathBuf,
     },
 
+    /// Warn once about legacy ciphertexts in a devShell decryption batch.
+    #[command(hide = true)]
+    WarnLegacy { ciphertexts: Vec<PathBuf> },
+
     /// Decrypt a file
     Decrypt {
         ciphertext: PathBuf,
@@ -848,6 +852,20 @@ fn require_project_root(cwd: &Path) -> PathBuf {
     }
 }
 
+// Match the hook's regular-file check. Leave errors and strict policy enforcement to rage.
+fn needs_pq_warning(path: &Path, policy: PqcPolicy) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(header) = age::Decryptor::new(ArmoredReader::new(std::io::BufReader::new(file))) else {
+        return false;
+    };
+    matches!(policy.check_decrypt_header(&header), Ok(Some(_)))
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -923,6 +941,17 @@ fn main() {
             }
             std::fs::write(ciphertext, ciphertext_data).unwrap();
             eprintln!("Wrote ciphertext to {:?}", ciphertext);
+        }
+        Commands::WarnLegacy { ciphertexts } => {
+            if policy.warnings == PqcWarnings::Default
+                && ciphertexts
+                    .iter()
+                    .any(|path| needs_pq_warning(path, policy))
+            {
+                eprintln!(
+                    "Warning: Some Arcanum secrets still use legacy encryption. Re-encrypt them with post-quantum recipients. See {PQ_WARNING_URL}"
+                );
+            }
         }
         Commands::Decrypt {
             ciphertext,
